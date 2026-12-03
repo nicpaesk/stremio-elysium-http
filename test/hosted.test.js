@@ -500,3 +500,57 @@ test('long configured cache durations survive the hosted instance cache and acti
   assert.match((await requestStreams()).streams[0].title, /French/);
   assert.equal(releaseCalls(), 3, 'saving settings must discard the previous instance even with a long cache duration');
 });
+
+test('native 1Fichier profiles keep keys private and route playback through the selected provider', async t => {
+  const f = await fixture(t);
+  const nativeKey = 'onefichier_private_secret';
+  const { profile, cookie } = await f.create({ ...details, debridProvider: 'onefichier', debridKey: nativeKey });
+  assertPrivate(profile);
+  assert.equal(profile.settings.debridProvider, 'onefichier');
+  assert.ok(!JSON.stringify(profile).includes(nativeKey));
+  const base = `/${tokenOf(profile)}`;
+  const nativePlayPath = `${base}/play/onefichier/10`;
+  const installed = await (await f.request(`${base}/manifest.json`)).json();
+  assert.equal(installed.name, 'Elysium HTTP · 1Fichier Premium');
+  const firstStreams = await (await f.request(`${base}/stream/movie/tt0133093.json`)).json();
+  assert.equal(firstStreams.streams.length, 1);
+  assert.equal(firstStreams.streams[0].url, f.origin + nativePlayPath);
+  assert.ok(!JSON.stringify(firstStreams).includes(nativeKey));
+  assert.equal(f.calls.filter(([kind]) => kind === 'resolve').length, 0);
+  const playback = await f.request(nativePlayPath);
+  assert.equal(playback.status, 302);
+  assert.equal(playback.headers.get('location'), 'https://cdn.example/one.mkv');
+  assert.deepEqual(f.calls.filter(([kind]) => kind === 'resolve'), [['resolve', nativeKey]]);
+
+  const edit = await f.request('/api/profiles', 'PATCH', {
+    uuid: profile.uuid, revision: profile.revision, cacheTtl: { releases: 45 },
+  }, cookie);
+  assert.equal(edit.status, 200);
+  const saved = await edit.json();
+  assert.equal(saved.settings.debridProvider, 'onefichier');
+  assert.equal(saved.settings.cacheTtl.releases, 45);
+  assert.equal(saved.manifestUrl, profile.manifestUrl);
+  assert.equal(f.verified.at(-1).debridKey, nativeKey);
+  const reloaded = await (await f.session(cookie, profile.uuid)).json();
+  assertPrivate(reloaded);
+  assert.equal(reloaded.settings.debridProvider, 'onefichier');
+  assert.ok(!JSON.stringify(reloaded).includes(nativeKey));
+
+  const switchBody = { uuid: profile.uuid, revision: saved.revision, debridProvider: 'alldebrid', debridKey: '' };
+  assert.equal((await f.request('/api/profiles', 'PATCH', switchBody, cookie)).status, 400);
+  assert.equal((await f.request(nativePlayPath)).status, 302);
+  const switchedResponse = await f.request('/api/profiles', 'PATCH', { ...switchBody, debridKey: 'replacement_alldebrid_key' }, cookie);
+  assert.equal(switchedResponse.status, 200);
+  const switched = await switchedResponse.json();
+  assert.equal(switched.settings.debridProvider, 'alldebrid');
+  assert.equal(switched.manifestUrl, profile.manifestUrl);
+  const callsBeforeStaleUrl = f.calls.length;
+  assert.equal((await f.request(nativePlayPath)).status, 404);
+  assert.equal((await f.request(nativePlayPath, 'HEAD')).status, 404);
+  assert.equal(f.calls.length, callsBeforeStaleUrl);
+  const updatedStreams = await (await f.request(`${base}/stream/movie/tt0133093.json`)).json();
+  assert.equal(updatedStreams.streams[0].url, `${f.origin}${base}/play/alldebrid/10`);
+  assert.equal((await f.request('/api/profiles', 'PATCH', {
+    uuid: profile.uuid, revision: switched.revision, debridProvider: 'onefichier', debridKey: '',
+  }, cookie)).status, 400);
+});

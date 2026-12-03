@@ -7,8 +7,8 @@ import { createRequester, readJson, httpUrl } from './http.js';
 import { parseVideoId, matchTitles, usableRelease, isVideo } from './matching.js';
 
 export const manifest = {
-  id: 'org.nicpaesk.elysium.http', version: '0.5.0', name: 'Elysium HTTP',
-  description: 'HTTP streams from Elysium, resolved through your selected debrid account.',
+  id: 'org.nicpaesk.elysium.http', version: '0.6.0', name: 'Elysium HTTP',
+  description: 'HTTP streams from Elysium, resolved through your selected playback provider.',
   resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
   types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],
   behaviorHints: { p2p: false },
@@ -76,7 +76,7 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, now 
 
   async function play(id, providerId = provider.id) {
     // Cached Stremio options from a previous configuration must not use a different account.
-    if (providerId !== provider.id) throw new AddonError('PROVIDER_CHANGED', 'The selected debrid provider has changed. Refresh the stream list.', 404);
+    if (providerId !== provider.id) throw new AddonError('PROVIDER_CHANGED', 'The selected playback provider has changed. Refresh the stream list.', 404);
     return playbackCache.load(id, async () => {
       const hoster = await hosterCache.load(id, () => elysium.hosterLink(id));
       const result = await debrid.resolve(hoster, id);

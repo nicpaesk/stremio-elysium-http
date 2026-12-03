@@ -59,7 +59,7 @@ function createSingleServer(config, { addon = createAddon(config), logger = cons
       if (error instanceof URIError) return send(400, { error: 'Malformed URL' });
       const safe = publicError(error);
       logger.error(`[addon] ${safe.code}`); // No request URLs, upstream messages, API keys, or signed links.
-      if (safe.status === 503) res.setHeader('Retry-After', '10');
+      if (safe.status === 503) res.setHeader('Retry-After', String(safe.retryAfter || 10));
       return send(safe.status, { streams: [], error: { code: safe.code, message: safe.message }, cacheMaxAge: 0 });
     }
   });

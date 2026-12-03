@@ -17,7 +17,7 @@
     <section class="intro" aria-labelledby="page-title">
       <p class="eyebrow">A personal streaming add-on</p>
       <h1 id="page-title">Your streams.<br><span>Your setup.</span></h1>
-      <p class="lede">Connect Elysium to your preferred debrid service. Get one private link for Stremio, Nuvio, or AIOStreams.</p>
+      <p class="lede">Connect Elysium to your preferred playback provider. Get one private link for Stremio, Nuvio, or AIOStreams.</p>
     </section>
     <div class="layout">
       <section class="setup-card" aria-labelledby="form-title">
@@ -59,17 +59,20 @@
             <p class="field-help" id="elysium-help">Create a dedicated key in <a href="https://elysium-les5zamis.com/account/settings" target="_blank" rel="noreferrer">Account settings · Clés API</a>.</p>
           </fieldset>
           <fieldset>
-            <legend>Choose your debrid service</legend>
+            <legend>Choose your playback provider</legend>
             <p class="section-description">The selected service turns Elysium’s 1Fichier links into playable streams.</p>
             <div class="providers">
               <label class="provider"><input type="radio" name="debridProvider" value="alldebrid" checked><span class="provider-symbol">AD</span><span>AllDebrid</span></label>
               <label class="provider"><input type="radio" name="debridProvider" value="realdebrid"><span class="provider-symbol">RD</span><span>Real-Debrid</span></label>
               <label class="provider"><input type="radio" name="debridProvider" value="debridlink"><span class="provider-symbol">DL</span><span>Debrid-Link</span></label>
               <label class="provider"><input type="radio" name="debridProvider" value="premiumize"><span class="provider-symbol">PM</span><span>Premiumize</span></label>
+              <label class="provider provider-direct"><input type="radio" name="debridProvider" value="onefichier"><span class="provider-symbol">1F</span><span>1Fichier Premium</span><span class="provider-status">Experimental</span></label>
             </div>
             <label for="debrid-key" id="debrid-key-label">AllDebrid API key</label>
             <input id="debrid-key" name="debridKey" type="password" placeholder="Paste your API key" autocomplete="off" spellcheck="false" maxlength="2048" required aria-describedby="debrid-help">
             <p class="field-help" id="debrid-help">Use an API key from your provider account, not your password. Your plan must support 1Fichier.</p>
+            <p class="field-help" id="onefichier-key-help" hidden>Create your API key in <a href="https://1fichier.com/console/params.pl" target="_blank" rel="noreferrer">1Fichier account settings</a>.</p>
+            <div class="provider-warning" id="onefichier-warning" role="note" hidden><p><strong>Experimental:</strong> 1Fichier rate limits can delay playback or reconnects. A debrid service is recommended for now, especially if you seek frequently. Repeated seeking and long pauses still need live testing.</p><p>Downloads from datacenter or VPN IPs may require an eligible plan or CDN. This add-on does not automatically use paid CDN traffic.</p></div>
           </fieldset>
           <fieldset>
             <legend>Set your preferences</legend>
@@ -86,7 +89,7 @@
                 <div><label for="cache-metadata">Title metadata <span class="optional">seconds</span></label><input id="cache-metadata" name="cacheMetadata" type="number" min="0" max="86400" step="1" value="3600" required aria-describedby="cache-help cache-metadata-help"><p class="field-help" id="cache-metadata-help">Default: 3600 (1 hour). Maximum: 86400 (24 hours).</p></div>
                 <div><label for="cache-releases">Elysium search and releases <span class="optional">seconds</span></label><input id="cache-releases" name="cacheReleases" type="number" min="0" max="86400" step="1" value="300" required aria-describedby="cache-help cache-releases-help"><p class="field-help" id="cache-releases-help">Default: 300 (5 minutes). Maximum: 86400 (24 hours).</p></div>
                 <div><label for="cache-hoster">1Fichier links <span class="optional">seconds</span></label><input id="cache-hoster" name="cacheHoster" type="number" min="0" max="86400" step="1" value="1800" required aria-describedby="cache-help cache-hoster-help"><p class="field-help" id="cache-hoster-help">Default: 1800 (30 minutes). Maximum: 86400 (24 hours).</p></div>
-                <div><label for="cache-playback">Debrid playback URLs <span class="optional">seconds</span></label><input id="cache-playback" name="cachePlayback" type="number" min="0" max="3600" step="1" value="60" required aria-describedby="cache-help cache-playback-help"><p class="field-help" id="cache-playback-help">Default: 60 (1 minute). Maximum: 3600 (1 hour). Longer durations may retain expired playback URLs.</p></div>
+                <div><label for="cache-playback">Final playback URLs <span class="optional">seconds</span></label><input id="cache-playback" name="cachePlayback" type="number" min="0" max="3600" step="1" value="60" required aria-describedby="cache-help cache-playback-help"><p class="field-help" id="cache-playback-help">Default: 60 (1 minute). Maximum: 3600 (1 hour). Longer durations may retain expired playback URLs.</p></div>
               </div>
               <button type="button" class="secondary" id="reset-cache-defaults">Restore cache defaults</button>
               <p class="field-help">Saving a duration change clears your add-on caches. AIOStreams may cache its own results separately.</p>
@@ -126,7 +129,7 @@
         </div>
       </aside>
     </div>
-    <footer><span>Elysium HTTP · Independent add-on</span><span>AllDebrid · Real-Debrid · Debrid-Link · Premiumize</span></footer>
+    <footer><span>Elysium HTTP · Independent add-on</span><span>AllDebrid · Real-Debrid · Debrid-Link · Premiumize · 1Fichier Premium</span></footer>
   </main>
   <dialog id="access-dialog" aria-labelledby="action-title" aria-describedby="action-description">
     <form id="action-form">

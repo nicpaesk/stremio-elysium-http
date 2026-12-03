@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 const form = $('configuration-form');
-const names = { alldebrid: 'AllDebrid', realdebrid: 'Real-Debrid', debridlink: 'Debrid-Link', premiumize: 'Premiumize' };
+const names = { alldebrid: 'AllDebrid', realdebrid: 'Real-Debrid', debridlink: 'Debrid-Link', premiumize: 'Premiumize', onefichier: '1Fichier Premium' };
 const cacheDefaults = Object.freeze({ metadata: 3600, releases: 300, hoster: 1800, playback: 60 });
 const initialHash = new URLSearchParams(location.hash.slice(1));
 let managementToken = initialHash.get('manage') || '';
@@ -31,6 +31,13 @@ function clearPasswords(container = document) {
 function clearCopyFallbacks() { document.querySelectorAll('.copy-fallback').forEach(element => element.remove()); }
 function updateKeyFields() {
   $('debrid-key-label').textContent = `${names[selectedProvider()]} API key`;
+  const direct = selectedProvider() === 'onefichier';
+  $('onefichier-key-help').hidden = !direct;
+  $('onefichier-warning').hidden = !direct;
+  $('debrid-help').textContent = direct
+    ? 'Use your 1Fichier Premium API key, not your account password.'
+    : 'Use an API key from your provider account, not your password. Your plan must support 1Fichier.';
+  $('debrid-key').setAttribute('aria-describedby', direct ? 'debrid-help onefichier-key-help onefichier-warning' : 'debrid-help');
   const editing = profile && !profile.legacy;
   const canKeep = editing && profile.settings.debridProvider === selectedProvider();
   $('debrid-key').required = !canKeep;

@@ -23,7 +23,7 @@ export function validateProfile(input, previous) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new AddonError('INVALID_CONFIG', 'Enter your account details and preferences.', 400);
   let provider;
   try { provider = providerInfo(input.debridProvider ?? previous?.debridProvider); }
-  catch { throw new AddonError('INVALID_CONFIG', 'Choose one of the four supported debrid providers.', 400); }
+  catch { throw new AddonError('INVALID_CONFIG', 'Choose a supported playback provider.', 400); }
   const key = (name, fallback) => {
     const raw = input[name];
     if (raw !== undefined && typeof raw !== 'string') throw new AddonError('INVALID_CONFIG', 'API keys must be text.', 400);

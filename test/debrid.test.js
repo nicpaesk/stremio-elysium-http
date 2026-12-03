@@ -11,13 +11,14 @@ const SOURCE = 'https://1fichier.com/?example';
 const MEDIA = 'https://cdn.example/video.mkv';
 const ok = data => Response.json(data);
 
-test('only the four selected providers are registered; existing configurations use AllDebrid', () => {
-  assert.deepEqual(Object.keys(PROVIDERS), ['alldebrid', 'realdebrid', 'debridlink', 'premiumize']);
+test('four debrid providers and native 1Fichier are registered; existing configurations use AllDebrid', () => {
+  assert.deepEqual(Object.keys(PROVIDERS), ['alldebrid', 'realdebrid', 'debridlink', 'premiumize', 'onefichier']);
   const env = { ELYSIUM_API_KEY: 'elysium-test', ALLDEBRID_API_KEY: SECRET, ADDON_TOKEN: 'a'.repeat(64) };
   assert.equal(loadConfig(env).debridProvider, 'alldebrid');
   assert.equal(loadConfig(env).debridKey, SECRET);
   assert.equal(providerInfo('Real-Debrid').id, 'realdebrid');
   assert.equal(providerInfo('debrid-link').id, 'debridlink');
+  assert.equal(providerInfo('1fichier').id, 'onefichier');
   assert.throws(() => loadConfig({ ...env, DEBRID_PROVIDER: 'unavailable-service' }), /DEBRID_PROVIDER/);
   for (const [id, info] of Object.entries(PROVIDERS)) {
     const config = loadConfig({ ELYSIUM_API_KEY: 'elysium-test', ADDON_TOKEN: 'a'.repeat(64), DEBRID_PROVIDER: id, [info.env]: SECRET });

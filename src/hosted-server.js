@@ -237,7 +237,7 @@ export function createHostedServer(config, options = {}) {
         return res.end(req.method === 'HEAD' ? undefined : asset.body);
       }
       if (url.pathname === '/manifest.json') {
-        return send(200, { ...manifest, description: 'Configure your own Elysium and debrid accounts to install.',
+        return send(200, { ...manifest, description: 'Configure your own Elysium and playback provider accounts to install.',
           behaviorHints: { ...manifest.behaviorHints, configurable: true, configurationRequired: true } });
       }
       const parts = url.pathname.split('/').slice(1).map(decodeURIComponent);
@@ -277,7 +277,7 @@ export function createHostedServer(config, options = {}) {
       if (error instanceof URIError) return send(400, { error: { code: 'INVALID_URL', message: 'Malformed URL.' } });
       const safe = publicError(error);
       if (safe.status >= 500) logger.error(`[addon] ${safe.code}`);
-      if ([429, 503].includes(safe.status)) res.setHeader('Retry-After', safe.status === 429 ? '900' : '10');
+      if ([429, 503].includes(safe.status)) res.setHeader('Retry-After', String(safe.retryAfter || (safe.status === 429 ? 900 : 10)));
       return send(safe.status, { streams: [], error: { code: safe.code, message: safe.message }, cacheMaxAge: 0 });
     }
   });
