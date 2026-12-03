@@ -2,3 +2,5 @@
 !package.json
 !src/
 !src/**
+!public/
+!public/**

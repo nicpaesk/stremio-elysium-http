@@ -6,3 +6,6 @@ node_modules/
 coverage/
 .cache/
 *.log
+data/
+*.sqlite
+*.sqlite-*

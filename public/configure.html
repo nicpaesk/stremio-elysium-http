@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Configure your add-on · Elysium HTTP</title>
+  <link rel="stylesheet" href="/assets/configure.css">
+  <script src="/assets/configure.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Elysium HTTP home"><span class="brand-mark" aria-hidden="true">E</span><span>Elysium <strong>HTTP</strong></span></a>
+    <span class="top-note">Your accounts. Your collection.</span>
+  </header>
+  <main>
+    <section class="intro" aria-labelledby="page-title">
+      <p class="eyebrow">A personal streaming add-on</p>
+      <h1 id="page-title">Your streams.<br><span>Your setup.</span></h1>
+      <p class="lede">Connect Elysium to your preferred debrid service. Get one private link for Stremio, Nuvio, or AIOStreams.</p>
+    </section>
+    <div class="layout">
+      <section class="setup-card" aria-labelledby="form-title">
+        <div class="card-heading"><div><p class="eyebrow">Configuration</p><h2 id="form-title">Make it yours</h2></div><span class="badge" id="mode-badge">Personal setup</span></div>
+        <form id="configuration-form">
+          <fieldset>
+            <legend>Connect Elysium</legend>
+            <p class="section-description">Use your own Elysium account to find movie and episode releases.</p>
+            <label for="elysium-key">Elysium API key</label>
+            <input id="elysium-key" name="elysiumKey" type="password" placeholder="els_…" autocomplete="off" spellcheck="false" maxlength="2048" required aria-describedby="elysium-help">
+            <p class="field-help" id="elysium-help">Create a dedicated key in <a href="https://elysium-les5zamis.com/account/settings" target="_blank" rel="noreferrer">Account settings · Clés API</a>.</p>
+          </fieldset>
+          <fieldset>
+            <legend>Choose your debrid service</legend>
+            <p class="section-description">The selected service turns Elysium’s 1Fichier links into playable streams.</p>
+            <div class="providers">
+              <label class="provider"><input type="radio" name="debridProvider" value="alldebrid" checked><span class="provider-symbol">AD</span><span>AllDebrid</span></label>
+              <label class="provider"><input type="radio" name="debridProvider" value="realdebrid"><span class="provider-symbol">RD</span><span>Real-Debrid</span></label>
+              <label class="provider"><input type="radio" name="debridProvider" value="debridlink"><span class="provider-symbol">DL</span><span>Debrid-Link</span></label>
+              <label class="provider"><input type="radio" name="debridProvider" value="premiumize"><span class="provider-symbol">PM</span><span>Premiumize</span></label>
+            </div>
+            <label for="debrid-key" id="debrid-key-label">AllDebrid API key</label>
+            <input id="debrid-key" name="debridKey" type="password" placeholder="Paste your API key" autocomplete="off" spellcheck="false" maxlength="2048" required aria-describedby="debrid-help">
+            <p class="field-help" id="debrid-help">Use an API key from your provider account, not your password. Your plan must support 1Fichier.</p>
+          </fieldset>
+          <fieldset>
+            <legend>Set your preferences</legend>
+            <div class="preferences">
+              <div><label for="language">Audio language <span class="optional">optional</span></label><input id="language" name="language" placeholder="All languages" maxlength="80" list="languages"><datalist id="languages"><option value="TrueFrench"><option value="French"><option value="English"><option value="French (Canada)"></datalist><p class="field-help">Use the exact language label shown by Elysium.</p></div>
+              <div><label for="max-streams">Maximum stream options</label><input id="max-streams" name="maxStreams" type="number" min="1" max="100" value="30" required><p class="field-help">Between 1 and 100 per movie or episode.</p></div>
+            </div>
+          </fieldset>
+          <div class="form-footer">
+            <p class="privacy-note">Your keys are encrypted on this server. They won’t appear in your installation link. Only configure accounts you trust this instance to use.</p>
+            <button type="submit" class="primary" id="save-button">Create my install link</button>
+            <p id="status" class="status" role="status" aria-live="polite"></p>
+          </div>
+        </form>
+        <div id="management-actions" class="management-actions" hidden><button type="button" class="danger-link" id="delete-button">Delete this configuration</button><span>Revokes this add-on’s installation links.</span></div>
+        <noscript><p class="notice">Enable JavaScript to configure and install this add-on.</p></noscript>
+      </section>
+      <aside class="install-panel" aria-labelledby="install-title">
+        <div class="install-heading"><span class="small-mark" aria-hidden="true">E</span><p class="eyebrow">Ready for your player</p><h2 id="install-title">One link.<br>Your favourite apps.</h2><p>Your private link connects your player to this Elysium add-on.</p><div class="app-tags"><span>Stremio</span><span>Nuvio</span><span>AIOStreams</span></div></div>
+        <div id="before-install" class="install-body"><h3>From setup to streaming</h3><ol><li>Connect your two accounts.</li><li>Create and copy your private link.</li><li>Add it to your player’s add-ons.</li></ol><p class="field-help">We check both API keys before creating your link. Playback depends on your provider’s current 1Fichier availability.</p></div>
+        <div id="install-result" class="install-body" hidden>
+          <p class="success-label">Configuration saved</p><h3>Your add-on is ready to install</h3>
+          <label for="manifest-url">Private manifest URL</label><textarea id="manifest-url" rows="3" readonly spellcheck="false"></textarea>
+          <div class="result-buttons"><button type="button" id="copy-manifest" class="secondary">Copy manifest URL</button><a id="install-stremio" class="primary install-link" href="#">Install in Stremio</a></div>
+          <p class="field-help">For Nuvio, add this URL in Add-ons. For AIOStreams, choose Custom addon and allow HTTP streams.</p>
+          <div class="management-box"><h3>Keep your management link</h3><p>Use this separate private link to change keys, update preferences, or delete your configuration. Anyone with it can manage this setup.</p><button type="button" id="copy-management" class="secondary">Copy management link</button></div>
+          <p class="field-help" id="reinstall-note">Keep both links private. Your installation link grants streaming access through your accounts.</p>
+        </div>
+      </aside>
+    </div>
+    <footer><span>Elysium HTTP · Independent add-on</span><span>AllDebrid · Real-Debrid · Debrid-Link · Premiumize</span></footer>
+  </main>
+</body>
+</html>

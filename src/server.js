@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { createAddon } from './addon.js';
 import { loadConfig } from './config.js';
 import { publicError } from './errors.js';
+import { createHostedServer } from './hosted-server.js';
 
 function tokenMatches(actual, expected) {
   const a = Buffer.from(actual || '');
@@ -11,7 +12,11 @@ function tokenMatches(actual, expected) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export function createServer(config, { addon = createAddon(config), logger = console } = {}) {
+export function createServer(config, options = {}) {
+  return config.mode === 'multi' ? createHostedServer(config, options) : createSingleServer(config, options);
+}
+
+function createSingleServer(config, { addon = createAddon(config), logger = console } = {}) {
   return http.createServer({ requestTimeout: 60000, headersTimeout: 10000, maxHeaderSize: 16384 }, async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -28,6 +33,7 @@ export function createServer(config, { addon = createAddon(config), logger = con
     try {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname === '/health') return send(200, { status: 'ok' });
+      if (url.pathname === '/api/site') return send(200, { mode: 'single' });
       if (url.pathname === '/') return send(200, { name: 'Elysium HTTP', installation: 'Use /<ADDON_TOKEN>/manifest.json as the Stremio add-on URL.' });
       const parts = url.pathname.split('/').slice(1).map(decodeURIComponent);
       if (!tokenMatches(parts.shift(), config.addonToken)) return send(404, { error: 'Not found' });
@@ -61,9 +67,10 @@ export function createServer(config, { addon = createAddon(config), logger = con
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
+    process.umask(0o077);
     const config = loadConfig();
     const server = createServer(config);
-    server.listen(config.port, config.host, () => console.log(`Elysium HTTP add-on listening on port ${config.port}. See README for the private installation URL.`));
+    server.listen(config.port, config.host, () => console.log(`Elysium HTTP listening on port ${config.port} in ${config.mode} mode. See README for setup.`));
     for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => server.close(() => process.exit(0)));
   } catch (error) {
     console.error(error.message);

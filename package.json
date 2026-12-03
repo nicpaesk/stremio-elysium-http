@@ -1,14 +1,16 @@
 {
   "name": "stremio-elysium-http",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Private Stremio HTTP streams for Elysium with AllDebrid, Real-Debrid, Debrid-Link, or Premiumize",
+  "description": "Hosted, configurable Elysium HTTP add-on for Stremio-compatible players",
   "engines": { "node": ">=24" },
   "scripts": {
     "start": "node --use-env-proxy --env-file-if-exists=.env src/server.js",
+    "dev": "node --use-env-proxy --env-file-if-exists=.env scripts/dev.js",
+    "init": "node scripts/init.js",
     "test": "node --test",
-    "check": "node --check src/server.js && node --test",
+    "check": "node --check src/server.js && node --check public/configure.js && node --check scripts/smoke.js && node --test",
     "smoke": "node --use-env-proxy --env-file-if-exists=.env scripts/smoke.js"
   }
 }

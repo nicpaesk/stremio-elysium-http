@@ -8,6 +8,11 @@ services:
     environment:
       HOST: 0.0.0.0
       PORT: 7000
+      DATA_DIR: /app/data
+    volumes:
+      - addon_data:/app/data
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+volumes:
+  addon_data:

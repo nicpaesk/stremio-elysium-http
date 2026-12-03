@@ -1,88 +1,105 @@
 # Elysium HTTP for Stremio
 
-A private, self-hosted Stremio add-on that finds movie and episode releases through Elysium's **HTTP REST API** and resolves their 1Fichier links with **AllDebrid, Real-Debrid, Debrid-Link, or Premiumize**. Choose one provider per running instance. It uses no Newznab or Usenet endpoints.
+Host a configuration website where each person connects **their own Elysium account and debrid account**, then receives a private manifest URL for Stremio, Nuvio, or AIOStreams. The same Node service serves the website, manifests, stream results, and playback redirects. It uses Elysium’s separate HTTP REST API, not its Usenet/Newznab API.
 
-## Live testing reminder
+Supported services: **AllDebrid, Real-Debrid, Debrid-Link, and Premiumize**. One provider is selected per configuration. No dependencies are required beyond Node.js 24+; Docker is also supported.
 
-**DO NOT FORGET TO TEST ALL FOUR DEBRID INTEGRATIONS WITH REAL ACCOUNTS. Automated tests use simulated provider responses; successful Elysium searches do not establish successful playback. All four providers still need live playback verification.**
+**LIVE TESTING STILL REQUIRED: test real 1Fichier playback with ALL FOUR providers before relying on them. Automated tests and account authentication do not prove current host access or successful playback.**
 
-- [ ] **AllDebrid:** resolve a movie and an episode; start playback; seek/resume; retry after the generated URL expires.
-- [ ] **Real-Debrid:** resolve a movie and an episode; start playback; seek/resume; retry after the generated URL expires.
-- [ ] **Debrid-Link:** resolve a movie and an episode; start playback; seek/resume; retry after the generated URL expires; verify processing/retry handling if encountered.
-- [ ] **Premiumize:** resolve a movie and an episode; start playback; seek/resume; retry after the generated URL expires.
+- [ ] **AllDebrid:** configure an account, play a movie and an episode, test seeking and delayed-link retry.
+- [ ] **Real-Debrid:** configure an account, play a movie and an episode, test seeking from the intended client/network.
+- [ ] **Debrid-Link:** configure an account, play a movie and an episode, test seeking and processing-job retry.
+- [ ] **Premiumize:** configure an account, play a movie and an episode, confirm direct-download host support and seeking.
+- [ ] **Players:** install a private manifest in Stremio, Nuvio, and AIOStreams; test playback, an edited configuration, and a revoked link.
 
-**Run these checks from the intended hosting connection and Stremio device before marking a provider verified.** Record the test date and deployment in these checkboxes when completed. Provider host support, account quotas, and IP restrictions can change. See [Verify](#verify) for the account and link-resolution smoke commands.
+## What visitors do
 
-## Requirements
+1. Open `https://your-addon.example/configure` (the root URL opens the same page).
+2. Enter their Elysium API key, choose a debrid provider, enter its API key, and optionally set an audio-language filter and maximum stream count.
+3. Click **Create my install link**. The server checks both accounts using read-only API calls and saves an encrypted configuration.
+4. Click **Install in Stremio**, or copy the generated HTTPS manifest URL into their player.
+5. Save the separate **management link** to edit or delete the configuration later.
 
-- Node.js 24 or Docker. There are no npm dependencies.
-- An Elysium API key from **Account settings → Clés API**.
-- An API key for your chosen debrid provider and a subscription that supports 1Fichier.
-- Stremio Desktop, Android, or another client capable of playing the returned file's codecs. Most releases are MKV; browser-only playback is not guaranteed.
+The manifest is fetched from a URL, not downloaded as a file. It looks like `https://your-addon.example/<random-install-token>/manifest.json`; API keys are never encoded in it. The public `/manifest.json` advertises that configuration is required.
+
+| Client | Installation |
+| --- | --- |
+| Stremio | Use the install button, or paste the manifest URL in the add-on installation field. |
+| Nuvio | Add the manifest URL through its add-on manager. |
+| AIOStreams | Add it as a Custom addon. The AIOStreams instance must allow HTTP streams; some public instances disable them. See [AIOStreams setup](https://aiostreams.org/configuration/setup/). |
+
+This add-on provides streams for IMDb movie and episode IDs, not its own catalog. AIOStreams and client compatibility still need the live checks above. A hosted AIOStreams instance receives the private manifest token and can use it to request streams; use an instance you trust.
+
+The management link is separate from the install link. Keys stay hidden when reopening settings; leaving them blank retains them. Changing providers requires a new provider key. **Every save renews the installation URL and revokes the old one: reinstall the new URL in your player.** The management URL stays the same. Deleting the configuration revokes both links. Already-issued provider media URLs may remain usable until the provider expires them.
 
 ## Run locally
 
 ```sh
 git clone https://github.com/nicpaesk/stremio-elysium-http.git
 cd stremio-elysium-http
-cp .env.example .env
-chmod 600 .env
-node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
-```
-
-Edit `.env`: set `ELYSIUM_API_KEY`, the generated `ADDON_TOKEN`, and `DEBRID_PROVIDER` with its corresponding API key from the table below. Other provider keys may be left blank. Keep `PUBLIC_BASE_URL=http://localhost:7000` when Stremio and the add-on run on the same computer.
-
-| Provider | `DEBRID_PROVIDER` | API key variable | Stream label |
-| --- | --- | --- | --- |
-| AllDebrid | `alldebrid` | `ALLDEBRID_API_KEY` | `AD` |
-| Real-Debrid | `realdebrid` | `REALDEBRID_API_KEY` | `RD` |
-| Debrid-Link | `debridlink` | `DEBRIDLINK_API_KEY` | `DL` |
-| Premiumize | `premiumize` | `PREMIUMIZE_API_KEY` | `PM` |
-
-For example, to use Real-Debrid:
-
-```dotenv
-DEBRID_PROVIDER=realdebrid
-REALDEBRID_API_KEY=your_private_api_token
-```
-
-Use the provider's API key/token, not your account password. Real-Debrid and Debrid-Link also accept access tokens; expiring OAuth tokens must be refreshed externally and replaced in the configuration. This private add-on does not run an OAuth sign-in or refresh service.
-
-Existing `.env` files without `DEBRID_PROVIDER` keep using AllDebrid. Changing providers requires restarting the add-on and refreshing/reinstalling it in Stremio to update its name and stream choices. Old provider-specific playback URLs are rejected after a switch; they cannot silently consume the newly selected account. Legacy AllDebrid playback URLs remain supported while AllDebrid is selected.
-
-```sh
+npm run init
 npm start
 ```
 
-In Stremio's add-on search/install field, paste:
+Open `http://localhost:7000/configure`. `npm run init` creates a private `.env` with a random encryption key and refuses to overwrite an existing file. There is no `npm install` step because the project has no package dependencies. For Docker-only machines without Node, copy `.env.example` to `.env` and generate a key with `openssl rand -hex 32`.
 
-```text
-http://localhost:7000/<ADDON_TOKEN>/manifest.json
+Use API keys/tokens, not account passwords. Generate a dedicated Elysium key in [Account settings → Clés API](https://elysium-les5zamis.com/account/settings). AllDebrid keys are managed at [alldebrid.com/apikeys](https://alldebrid.com/apikeys/); use the API key/token provided by your selected provider. Expiring OAuth access tokens must be refreshed externally and replaced through the management page; this service does not provide OAuth sign-in or automatic refresh.
+
+## Host the website
+
+Use a persistent Node/Docker host with a public HTTPS domain. A static host alone cannot run the API or save profiles. This implementation uses a local SQLite database: deploy **one application instance with a persistent writable disk**, not ephemeral serverless storage or independent replicas.
+
+1. Create `.env` as above. Set `APP_MODE=multi` and `PUBLIC_BASE_URL=https://your-addon.example` with no path.
+2. Keep the generated `CONFIG_ENCRYPTION_KEY` stable. Do not put an operator’s Elysium/debrid keys in the shared configuration: visitors supply their own through the page.
+3. Run `docker compose up --build -d`, or run `npm start` under your process manager.
+4. Route the HTTPS domain through a reverse proxy to `127.0.0.1:7000`. Allow at least 90 seconds for upstream playback resolution. Do not cache add-on responses or log request paths/bodies: paths contain private install tokens.
+5. Set `TRUST_PROXY_HOPS=1` only if exactly one trusted proxy is in front of Node and direct external access to port 7000 is blocked. Adjust to the actual trusted chain if needed; the default `0` ignores forwarded headers.
+
+For example, Caddy on the same host can obtain HTTPS certificates using:
+
+```caddyfile
+your-addon.example {
+    reverse_proxy 127.0.0.1:7000
+}
 ```
 
-Replace `<ADDON_TOKEN>` with your generated token. Open an existing movie or episode in Stremio to see **Elysium · AD**, **RD**, **DL**, or **PM** stream options for the configured provider. This is a stream provider; it does not add a separate catalog.
+Point the domain at the host and permit ports 80/443. Do not enable Caddy access logging for this site. Check any upstream CDN/hosting logs too. `PUBLIC_BASE_URL` must exactly match the browser’s origin, including a non-default port if used; configuration submissions from another origin are rejected.
 
-For a different device, set `PUBLIC_BASE_URL` to an address that device can reach and reinstall using that address. For remote access, use an HTTPS reverse proxy. The installation URL grants access to your add-on and must remain private. Avoid logging URL paths at the reverse proxy. The Cloud workspace's authenticated preview is for setup/testing and cannot serve as a normal Stremio installation endpoint.
+Docker binds Node to host loopback, runs as a non-root user with a read-only root filesystem, and stores the encrypted database in the named `addon_data` volume at `/app/data`. With plain Node, `DATA_DIR` defaults to `./data`. Persist the **entire data directory** and keep the encryption key in the host’s secret/environment storage. To make a filesystem backup, stop the application first, copy the data/volume, and then restart; back up the encryption key separately. Restore both together. Changing or losing the key makes existing profiles unreadable; startup fails if the key does not match the database. `docker compose down -v` deletes the profiles volume and must not be used for normal upgrades.
 
-## Docker
+For updates, pull the repository and run `docker compose up --build -d`; retain `.env` and the volume. The configuration website is publicly reachable, while every saved profile requires its unguessable links. There is no visitor login, email recovery, or billing system. A lost management link cannot be recovered through the UI; create a new profile and revoke obsolete dedicated upstream API keys if necessary.
 
-Create `.env` as above, then:
+Account checks and link resolution originate from your server. AllDebrid may require an email confirmation (`AUTH_BLOCKED`) or reject datacenter/server IPs (`NO_SERVER`); other providers have their own network, host and traffic restrictions. The player normally downloads directly from the provider after a redirect, so the server and player can have different IP addresses. Verify that this workflow is permitted and works for your selected service/network. The add-on does not proxy video traffic or automatically enable paid remote traffic.
 
-```sh
-docker compose up --build -d
-```
+## Operator settings
 
-The compose file binds port 7000 to the host's loopback interface. For LAN access, change that binding deliberately and set `PUBLIC_BASE_URL` to your reachable address. For HTTPS, put a reverse proxy in front of this port. The container runs as a non-root user and receives keys only at runtime.
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `APP_MODE` | `multi` for the configuration website, `single` for legacy personal use | `multi` unless an existing `ADDON_TOKEN` is set |
+| `CONFIG_ENCRYPTION_KEY` | Stable 32-byte key encoded as 64 hex characters | Required in multi mode |
+| `DATA_DIR` | Persistent writable SQLite directory | `./data`; `/app/data` in Docker |
+| `MAX_PROFILES` | Maximum saved configurations | `10000` |
+| `PUBLIC_BASE_URL` | Exact public HTTPS origin; HTTP allowed on localhost in multi mode | `http://localhost:7000` |
+| `HOST`, `PORT` | Listening interface and port | `0.0.0.0`, `7000` |
+| `TRUST_PROXY_HOPS` | Number of trusted reverse proxies, from 0 to 5 | `0` |
 
-AllDebrid can require email confirmation of a new connection (`AUTH_BLOCKED`) or reject datacenter/server IPs (`NO_SERVER`). Other providers can also restrict server IPs, host access, or traffic. Use a connection permitted by your provider. This add-on redirects playback to the selected provider; it does not proxy video traffic, automatically enable Real-Debrid paid remote traffic, or bypass provider connection restrictions.
+Profile creation is limited to 10 attempts per IP per 10 minutes; management requests to 60 per 10 minutes; add-on requests to 240 per minute. At most 20 account-verification operations run concurrently. Without correct trusted-proxy settings, users behind a proxy share its rate limit. Configure additional hosting-level limits as needed for your audience.
 
-## How it works
+## Privacy and account separation
 
-1. Stremio requests a movie IMDb ID or an episode ID such as `tt0903747:1:1`.
-2. The add-on asks Cinemeta for metadata, then searches Elysium `/api/v1/titles` by name. It selects the correct media type and matches the TMDB ID. A unique exact name/year match is used only when a comparable ID is unavailable; conflicting IDs are rejected.
-3. It reads all matching `/api/v1/ddls` pages and filters series releases to the requested episode. `S01E02` and `1x02` filenames are supported. Season packs, multi-episode releases, and known archives are excluded.
-4. Stremio receives quality, audio/subtitle languages, file size, and a private playback URL. Listing options does not unlock links or increment download counts.
-5. On playback, the add-on captures Elysium's download redirect **without forwarding its bearer token**, sends the 1Fichier URL to the selected provider, and redirects the player to the resolved media URL.
+API keys and saved install tokens are encrypted at rest using AES-256-GCM. Database lookup identifiers and management tokens are stored as SHA-256 hashes. The management token stays in the URL fragment and is sent only in JSON request bodies, never a request path. The page uses local assets, no analytics or third-party scripts, a restrictive content security policy, and a no-referrer policy.
+
+Encryption protects stored data, but the running server must decrypt keys to contact providers. **Users must trust the instance operator and hosting platform.** HTTPS protects submitted keys in transit. Both private links grant access: the installation link authorizes stream requests through that user’s accounts; the management link can change settings, retrieve the installation link, or delete the profile. Do not share either publicly. The raw API keys are never returned by the profile API.
+
+Each profile has its own Elysium client, provider client and caches. No user’s authenticated releases, pending provider jobs, or resolved media URLs are shared with another profile. The server checks profile validity on every authenticated request, including requests using a cached add-on. Revocation is checked again after playback resolution. Application logs contain sanitized error codes only. `.env`, keys, databases and local data are excluded from Git; Docker copies only application files.
+
+## Playback workflow
+
+1. The player requests an IMDb movie or episode ID such as `tt0903747:1:1`.
+2. Cinemeta supplies metadata. The add-on searches Elysium `/api/v1/titles` by name and matches type and TMDB ID. A unique exact name/year match is used only when a comparable ID is unavailable; conflicting IDs are rejected.
+3. It reads matching `/api/v1/ddls` pages and filters series releases to the requested episode. `S01E02` and `1x02` filenames are supported; season packs, multi-episode releases, and known archives are excluded.
+4. The player receives quality, languages, size and private playback URLs. Listing streams does not unlock links or increment download counts.
+5. On playback, the add-on captures Elysium’s download redirect **without forwarding its bearer token**, sends the 1Fichier link to the selected debrid provider, and redirects the player to the resolved media URL.
 
 | Provider | Resolution workflow |
 | --- | --- |
@@ -91,62 +108,42 @@ AllDebrid can require email confirmation of a new connection (`AUTH_BLOCKED`) or
 | Debrid-Link | `POST /api/v2/downloader/add`; use `downloadUrl`, polling `/downloader/list` for a processing job. |
 | Premiumize | `POST /api/transfer/directdl`; use the single video entry in `content`. No cloud transfer is created. |
 
-The provider must return one unambiguous video file. Multi-video responses are rejected instead of choosing an arbitrary episode. There is no automatic fallback to another provider or account.
+There is no automatic provider/account fallback. The provider must return one unambiguous directly playable video file. Archives, password-protected links and season-pack browsing are not supported. Releases with no filename extension can appear as options, but the resolved file must have a supported video extension. When matching is uncertain, no streams are returned.
 
-Elysium does not include raw hoster URLs in its normal list responses. Selecting a stream calls its download endpoint, which increments `downloads_count` and records an activity entry according to the API documentation.
-
-Release lookups are cached for five minutes. Resolved playback URLs are cached for one minute. Concurrent requests share the same work. AllDebrid delayed jobs and Debrid-Link processing jobs are polled at five-second intervals with a 25-second polling window; selecting the stream again resumes a retained pending job. Pending IDs are kept in bounded memory for up to 30 minutes for AllDebrid and 24 hours for Debrid-Link, and are lost on restart. Provider request latency can extend the polling window. Authenticated HTTP responses use `private, no-store`.
-
-Title searches depend on Elysium finding the Cinemeta name. The live API matched English names to localized title records during testing. If a title cannot be found or cannot be identified confidently, the add-on returns no streams rather than guessing. Only direct video files are supported; archive extraction, password-protected links, and season-pack browsing are not implemented. Releases without a filename extension can appear as options, but the resolved filename must have a supported video extension.
-
-## Configuration
-
-| Variable | Purpose | Default |
-| --- | --- | --- |
-| `ELYSIUM_API_KEY` | Elysium bearer token | Required |
-| `DEBRID_PROVIDER` | `alldebrid`, `realdebrid`, `debridlink`, or `premiumize` | `alldebrid` |
-| `ALLDEBRID_API_KEY` | AllDebrid bearer token | Required only when selected |
-| `REALDEBRID_API_KEY` | Real-Debrid API/access token | Required only when selected |
-| `DEBRIDLINK_API_KEY` | Debrid-Link API/access token | Required only when selected |
-| `PREMIUMIZE_API_KEY` | Premiumize API key | Required only when selected |
-| `ADDON_TOKEN` | Private install/playback URL token, 32–128 URL-safe characters | Required |
-| `PUBLIC_BASE_URL` | Origin reachable by Stremio, without a path | `http://localhost:7000` |
-| `PORT` | Listening port | `7000` |
-| `HOST` | Listening interface | `0.0.0.0` |
-| `MAX_STREAMS` | Maximum options, sorted by resolution then release ID | `30` |
-| `ELYSIUM_LANGUAGE` | Optional exact Elysium language filter | All languages |
-
-Keys are sent in authorization headers. Elysium and debrid credentials are not included in the manifest, stream URL, application logs, or repository. Keep `.env` private; it is excluded from Git and Docker build contexts. The install token is a separate secret: changing it revokes old install URLs and requires reinstalling the add-on in Stremio.
+Elysium’s download endpoint increments `downloads_count` and records an activity entry according to its documentation. Playback resolution triggers that endpoint. Release lookups are cached for five minutes and resolved URLs for one minute; concurrent requests share work **within one profile**. Profile instances are retained for 30 minutes in a bounded cache of 100 instances. Restart or eviction loses their caches and pending jobs. AllDebrid and Debrid-Link processing jobs are polled every five seconds for up to 25 seconds per request; selecting the stream again resumes a retained job. Pending IDs last at most 30 minutes (AllDebrid) or 24 hours (Debrid-Link), subject to profile-cache eviction. Provider request latency can extend the polling window. Authenticated responses use `private, no-store`.
 
 ## Verify
 
 ```sh
 npm run check
-npm run smoke
-SMOKE_ID=tt0903747:1:1 npm run smoke
 ```
 
-`npm run check` runs offline tests covering matching, pagination, all four provider contracts, authentication, redirect handling, delayed jobs, caching, provider switching, and the HTTP endpoints. GitHub Actions runs the same check without account secrets.
+The offline tests cover provider contracts, matching, pagination, delayed jobs, redirects, separate-account caches, encrypted persistence, link renewal/revocation, in-flight revocation, origin checks, request limits, and legacy mode. GitHub Actions runs the same checks without account secrets. These tests use mock providers and do not replace the live checklist above.
 
-The smoke check uses your configured keys to verify Elysium and the selected provider, then find releases. Account authentication alone does not establish access to 1Fichier. To resolve one selected release without downloading the media:
+For a saved profile, put its private URL in `SMOKE_MANIFEST_URL` in your local `.env`, start/reach the server, then:
 
 ```sh
+npm run smoke
+SMOKE_ID=tt0903747:1:1 npm run smoke
 npm run smoke -- --resolve
 ```
 
-To test another provider, set its key in `.env`, then override the selection for that command, for example:
+The default smoke check requests the manifest and stream list. `--resolve` resolves **one** release without following the final media redirect or downloading video; this can increment Elysium’s download counter and consume provider resources. URLs and credentials are omitted from its output. A successful resolve is not a full playback or codec test. Repeat through a separate saved configuration for each provider, then test in the actual players. `GET /health` checks server availability, not upstream account/host access.
 
-```sh
-DEBRID_PROVIDER=realdebrid npm run smoke -- --resolve
-DEBRID_PROVIDER=debridlink SMOKE_ID=tt0903747:1:1 npm run smoke -- --resolve
-DEBRID_PROVIDER=premiumize npm run smoke -- --resolve
-```
+## Existing single-account installations
 
-These examples use POSIX shell syntax. On other shells, change `DEBRID_PROVIDER` and optionally `SMOKE_ID` in the environment or `.env` instead.
+Existing `.env` files with `ADDON_TOKEN` and no `APP_MODE` keep their previous behavior. To explicitly use it, set `APP_MODE=single`, `ELYSIUM_API_KEY`, a random `ADDON_TOKEN` (32–128 URL-safe characters), and the chosen provider’s key below. `CONFIG_ENCRYPTION_KEY` and the database are unused in single mode; there is no configuration website.
 
-Resolution increments Elysium's download counter. A successful resolve confirms a media URL was returned; it does not prove codec compatibility or complete playback in every Stremio client.
+| `DEBRID_PROVIDER` | Required provider key |
+| --- | --- |
+| `alldebrid` (default) | `ALLDEBRID_API_KEY` |
+| `realdebrid` | `REALDEBRID_API_KEY` |
+| `debridlink` | `DEBRIDLINK_API_KEY` |
+| `premiumize` | `PREMIUMIZE_API_KEY` |
 
-`GET /health` checks that the HTTP server is running. It does not validate provider credentials. Provider failures produce a sanitized error code and message; logs intentionally omit raw requests, keys, and upstream responses.
+`MAX_STREAMS` defaults to 30 (1–100); `ELYSIUM_LANGUAGE` optionally sets the exact Elysium language filter. Install `PUBLIC_BASE_URL/<ADDON_TOKEN>/manifest.json`. Changing a provider requires a restart and refreshed installation; stale provider-specific playback URLs are rejected. Changing `ADDON_TOKEN` revokes the old personal endpoint. In single mode, `npm run smoke` without `SMOKE_MANIFEST_URL` checks upstream accounts and stream lookup directly.
+
+To migrate to the hosted website, set `APP_MODE=multi`, add a stable `CONFIG_ENCRYPTION_KEY`, and restart. Create a profile in the page and reinstall its new URL. Remove obsolete owner credentials from `.env`. Old single-mode installation URLs are not automatically imported.
 
 ## API references
 
@@ -156,6 +153,5 @@ Resolution increments Elysium's download counter. A successful resolve confirms 
 - [Debrid-Link API](https://debrid-link.com/api_doc/)
 - [Premiumize API](https://www.premiumize.me/api)
 - [Stremio add-on protocol](https://github.com/Stremio/stremio-addon-sdk/blob/master/docs/protocol.md)
-- [Stremio stream object](https://github.com/Stremio/stremio-addon-sdk/blob/master/docs/api/responses/stream.md)
 
-This is an independent integration, not an official project of Elysium, Stremio, or any of the supported debrid providers.
+This is an independent integration, not an official project of Elysium, Stremio, Nuvio, AIOStreams, or any of the supported debrid providers.
