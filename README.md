@@ -1,8 +1,8 @@
 # Elysium HTTP for Stremio
 
-A self-hosted add-on for Stremio, Nuvio and AIOStreams. Each user connects their own Elysium account and playback provider, then installs a private manifest URL. It searches Elysium’s [HTTP API](https://elysium-les5zamis.com/api/docs) and resolves 1Fichier links. It does not provide a catalog, use Usenet, or proxy/cache video files.
+A self-hosted add-on for Stremio, Nuvio and AIOStreams. Each user connects their own Elysium account, then installs a private manifest URL. It searches Elysium’s [HTTP API](https://elysium-les5zamis.com/api/docs) and plays its already-resolved 1Fichier download URLs directly. It does not provide a catalog, use Usenet, or proxy/cache video files.
 
-Providers: **AllDebrid, Real-Debrid, Debrid-Link, Premiumize, and direct 1Fichier Premium (experimental)**. This is an independent integration, not an official service.
+**Optional, experimental providers:** AllDebrid, Real-Debrid, Debrid-Link, Premiumize, and 1Fichier Premium. Enable one only to resolve ordinary share links; no extra provider account is needed for Elysium direct mode. This is an independent integration, not an official service.
 
 1Fichier download-server links already returned by Elysium stream directly; the selected provider handles ordinary share links. These direct URLs use the final playback cache duration, not the longer share-link duration.
 
@@ -59,7 +59,7 @@ The supplied Compose file fixes the local port at **7000** and stores profiles i
 
 ## Configure and install
 
-Open the website, enter service **API keys** (not account passwords), and choose an editing password. Elysium keys are created in [account settings](https://elysium-les5zamis.com/account/settings). Save the resulting UUID and password, then install the manifest URL in your player. For AIOStreams, use **Custom addon** and enable HTTP streams.
+Open the website, enter your Elysium **API key**, leave **Elysium direct** selected, and choose an editing password. Elysium keys are created in [account settings](https://elysium-les5zamis.com/account/settings). Extra accounts are under **Optional providers · experimental**; selecting Elysium direct on an existing profile removes its saved provider key when you save. Save the resulting UUID and password, then install the manifest URL in your player. For AIOStreams, use **Custom addon** and enable HTTP streams.
 
 Keep the installation URL private and use a host you trust: the URL grants streaming access, and the server needs usable account credentials. Reopen **Configure** in your player to edit. Normal edits keep the same URL; regenerating it requires reinstalling. There is no password-reset service.
 
@@ -80,7 +80,7 @@ For Docker, restart with `docker compose up --build -d` instead. Preserve `.env`
 
 `GET /health` checks that the app is running. `npm run check` runs offline checks. To test a deployed profile, set its private URL as `SMOKE_MANIFEST_URL` in `.env` and run `npm run smoke`; adding `-- --resolve` unlocks one stream and can consume provider quota.
 
-For a personal installation without the configuration website, use `APP_MODE=single` and the account fields in `.env.example`. Generate `ADDON_TOKEN` with `openssl rand -hex 32`, then install `PUBLIC_BASE_URL/<ADDON_TOKEN>/manifest.json`.
+For a personal installation without the configuration website, use `APP_MODE=single`, your `ELYSIUM_API_KEY`, and `DEBRID_PROVIDER=none`. Generate `ADDON_TOKEN` with `openssl rand -hex 32`, then install `PUBLIC_BASE_URL/<ADDON_TOKEN>/manifest.json`. Existing configurations keep their selected provider until you change it.
 
 ## License
 

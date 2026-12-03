@@ -6,6 +6,7 @@ import { loadConfig } from './config.js';
 import { publicError } from './errors.js';
 import { createHostedServer } from './hosted-server.js';
 import { createRuntime } from './runtime.js';
+import { configuredProvider } from './providers/index.js';
 
 function tokenMatches(actual, expected) {
   const a = Buffer.from(actual || '');
@@ -18,6 +19,7 @@ export function createServer(config, options = {}) {
 }
 
 function createSingleServer(config, { addon, logger = console, runtime = createRuntime(config) } = {}) {
+  const selectedProvider = configuredProvider(config).id;
   addon ||= createAddon(config, { cacheBudget: runtime.cacheBudget, publicMetadataCache: runtime.publicMetadataCache,
     accountBackoff: runtime.accountBackoff, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState });
   return http.createServer({ requestTimeout: 60000, headersTimeout: 10000, maxHeaderSize: 16384 }, async (req, res) => {
@@ -51,7 +53,7 @@ function createSingleServer(config, { addon, logger = console, runtime = createR
       const providerId = legacyPlay ? 'alldebrid' : parts[1];
       const releaseId = legacyPlay ? parts[1] : parts[2];
       if ((legacyPlay || namedPlay) && /^[1-9]\d{0,14}$/.test(releaseId)) {
-        if (providerId !== (config.debridProvider || 'alldebrid')) return send(404, { error: 'Provider changed; refresh the stream list.' });
+        if (providerId !== selectedProvider) return send(404, { error: 'Provider changed; refresh the stream list.' });
         // A preflight HEAD must not consume an Elysium download or provider unlock.
         if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
         const target = await runtime.run(req, res, 'play', () => addon.play(releaseId, providerId), 'single');

@@ -2,14 +2,14 @@ import { Cache } from './cache.js';
 import { normalizeCacheTtl } from './cache-settings.js';
 import { AddonError } from './errors.js';
 import { Elysium, isDirectOneFichierUrl } from './elysium.js';
-import { createProvider, providerInfo } from './providers/index.js';
+import { createProvider, configuredProvider } from './providers/index.js';
 import { httpUrl } from './http.js';
 import { createMetadataResolver, episodeIsConsistent } from './metadata.js';
 import { parseVideoId, metadataId, matchTitles, usableRelease, isVideo, isArchive } from './matching.js';
 import { WorkTracker, currentContext, runWithContext, trackWork } from './work.js';
 
 export const manifest = {
-  id: 'org.nicpaesk.elysium.http', version: '0.7.2', name: 'Elysium HTTP',
+  id: 'org.nicpaesk.elysium.http', version: '0.8.0', name: 'Elysium HTTP',
   description: 'HTTP streams from Elysium. Ready-to-play links stream directly; share links use your selected playback provider.',
   resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
   types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],
@@ -20,10 +20,10 @@ const values = value => Array.isArray(value) ? value.join(', ') : typeof value =
 const qualityRank = release => Number(`${release.quality} ${release.file_name}`.match(/(2160|1080|720|480)p/i)?.[1] || 0);
 
 export function createAddon(config, { fetchImpl, elysium, debrid, metadata, metadataRequest, cacheBudget, publicMetadataCache, accountBackoff, jobRegistry, state, now = Date.now } = {}) {
-  const provider = providerInfo(config.debridProvider);
+  const provider = configuredProvider(config);
   const tracker = new WorkTracker();
   elysium ||= new Elysium(config.elysiumKey, { fetchImpl, language: config.language, accountBackoff });
-  debrid ||= createProvider(config, { fetchImpl, jobRegistry, state, accountBackoff });
+  debrid = provider.id === 'none' ? null : debrid || createProvider(config, { fetchImpl, jobRegistry, state, accountBackoff });
   const ttl = normalizeCacheTtl(config.cacheTtl);
   const metaCache = new Cache(ttl.metadata * 1000, 300, now, { budget: cacheBudget });
   const releaseCache = new Cache(ttl.releases * 1000, 300, now, { budget: cacheBudget });
@@ -100,7 +100,10 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, meta
           throw new AddonError('UNSUPPORTED_FILE', 'This Elysium release is not a supported movie or episode file.');
         }
         result = { url: hoster, filename: release.file_name };
-      } else result = await debrid.resolve(hoster, id);
+      } else {
+        if (!debrid) throw new AddonError('PROVIDER_REQUIRED', 'Elysium returned a share link instead of a direct download. Configure an optional playback provider to use this release.', 422);
+        result = await debrid.resolve(hoster, id);
+      }
       const target = httpUrl(result.url);
       let decoded;
       try { decoded = decodeURIComponent(target?.href || ''); } catch { decoded = null; }
@@ -117,6 +120,6 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, meta
     metadata.dispose?.();
   }
   const tracked = operation => (...args) => runWithContext({ ...currentContext(), instanceTracker: tracker }, () => trackWork(operation(...args)));
-  return { manifest: { ...manifest, idPrefixes, resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes }], name: `Elysium HTTP · ${provider.name}` },
+  return { manifest: { ...manifest, idPrefixes, resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes }], name: provider.id === 'none' ? manifest.name : `Elysium HTTP · ${provider.name}` },
     streams: tracked(streams), play: tracked(play), dispose, whenIdle: () => tracker.whenIdle() };
 }

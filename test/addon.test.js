@@ -109,7 +109,7 @@ test('HTTP errors and logs never expose raw provider errors', async t => {
 });
 
 test('configuration requires secrets, a strong install token, and a valid origin', () => {
-  const env = { ELYSIUM_API_KEY: 'test', ALLDEBRID_API_KEY: 'test', ADDON_TOKEN: 'a'.repeat(64) };
+  const env = { ELYSIUM_API_KEY: 'test', DEBRID_PROVIDER: 'alldebrid', ALLDEBRID_API_KEY: 'test', ADDON_TOKEN: 'a'.repeat(64) };
   assert.equal(loadConfig(env).port, 7000);
   assert.throws(() => loadConfig({ ...env, ADDON_TOKEN: 'short' }));
   assert.throws(() => loadConfig({ ...env, PUBLIC_BASE_URL: 'https://user:pass@example.com' }));

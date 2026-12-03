@@ -68,7 +68,7 @@ export function createHostedServer(config, options = {}) {
   };
   const verifyProfile = options.verifyProfile || (async settings => {
     await new Elysium(settings.elysiumKey, { accountBackoff: runtime.accountBackoff }).get('me');
-    await createProvider(settings, sharedOptions).checkAccount();
+    await createProvider(settings, sharedOptions)?.checkAccount();
     await verifyMetadataManifest(settings.aiometadataUrl);
   });
   const pool = new ProfilePool({
@@ -311,7 +311,7 @@ export function createHostedServer(config, options = {}) {
         return res.end(req.method === 'HEAD' ? undefined : asset.body);
       }
       if (url.pathname === '/manifest.json') {
-        return send(200, { ...manifest, description: 'Configure your own Elysium and playback provider accounts to install.',
+        return send(200, { ...manifest, description: 'Configure your Elysium account to install. Extra playback providers are optional.',
           behaviorHints: { ...manifest.behaviorHints, configurable: true, configurationRequired: true } });
       }
       const parts = url.pathname.split('/').slice(1).map(decodeURIComponent);

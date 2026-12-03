@@ -24,15 +24,15 @@ export function loadConfig(env = process.env) {
     if (!Number.isInteger(trustedProxyHops) || trustedProxyHops < 0 || trustedProxyHops > 5) throw new Error('TRUST_PROXY_HOPS must be between 0 and 5.');
     return { ...common, encryptionKey: env.CONFIG_ENCRYPTION_KEY, dataDir: env.DATA_DIR || './data', maxProfiles, profileCacheMaxEntries, trustedProxyHops };
   }
-  const provider = providerInfo(env.DEBRID_PROVIDER || 'alldebrid');
-  for (const name of ['ELYSIUM_API_KEY', provider.env, 'ADDON_TOKEN']) {
+  const provider = providerInfo(env.DEBRID_PROVIDER || (env.ALLDEBRID_API_KEY?.trim() ? 'alldebrid' : 'none'));
+  for (const name of ['ELYSIUM_API_KEY', ...(provider.env ? [provider.env] : []), 'ADDON_TOKEN']) {
     if (!env[name]?.trim()) throw new Error(`Set ${name} in your environment or .env file.`);
     if (/[\r\n]/.test(env[name])) throw new Error(`${name} must not contain line breaks.`);
   }
   if (!/^[a-zA-Z0-9_-]{32,128}$/.test(env.ADDON_TOKEN)) throw new Error('ADDON_TOKEN must contain 32–128 URL-safe characters.');
   return { ...common,
     elysiumKey: env.ELYSIUM_API_KEY.trim(),
-    debridProvider: provider.id, debridKey: env[provider.env].trim(),
+    debridProvider: provider.id, debridKey: provider.env ? env[provider.env].trim() : '',
     addonToken: env.ADDON_TOKEN, maxStreams, language: env.ELYSIUM_LANGUAGE || '',
     aiometadataUrl: normalizeAiometadataUrl(env.AIOMETADATA_MANIFEST_URL || ''),
   };

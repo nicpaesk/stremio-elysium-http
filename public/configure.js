@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 const form = $('configuration-form');
-const names = { alldebrid: 'AllDebrid', realdebrid: 'Real-Debrid', debridlink: 'Debrid-Link', premiumize: 'Premiumize', onefichier: '1Fichier Premium' };
+const names = { none: 'Elysium direct', alldebrid: 'AllDebrid', realdebrid: 'Real-Debrid', debridlink: 'Debrid-Link', premiumize: 'Premiumize', onefichier: '1Fichier Premium' };
 const cacheDefaults = Object.freeze({ metadata: 3600, releases: 300, hoster: 1800, playback: 60 });
 const initialHash = new URLSearchParams(location.hash.slice(1));
 let managementToken = initialHash.get('manage') || '';
@@ -44,6 +44,11 @@ function clearPasswords(container = document) {
 }
 function clearCopyFallbacks() { document.querySelectorAll('.copy-fallback').forEach(element => element.remove()); }
 function updateKeyFields() {
+  const noProvider = selectedProvider() === 'none';
+  $('provider-key-fields').hidden = noProvider;
+  $('debrid-key').disabled = noProvider;
+  if (noProvider) $('debrid-key').value = '';
+  else $('optional-providers').open = true;
   $('debrid-key-label').textContent = `${names[selectedProvider()]} API key`;
   const direct = selectedProvider() === 'onefichier';
   $('onefichier-key-help').hidden = !direct;
@@ -54,8 +59,8 @@ function updateKeyFields() {
     + ' Links already resolved by Elysium stream directly without using this provider.';
   $('debrid-key').setAttribute('aria-describedby', direct ? 'debrid-help onefichier-key-help onefichier-warning' : 'debrid-help');
   const editing = profile && !profile.legacy;
-  const canKeep = editing && profile.settings.debridProvider === selectedProvider();
-  $('debrid-key').required = !canKeep;
+  const canKeep = editing && profile.settings.hasDebridKey === true && profile.settings.debridProvider === selectedProvider();
+  $('debrid-key').required = !noProvider && !canKeep;
   $('debrid-key').placeholder = canKeep ? 'Saved securely · leave blank to keep' : 'Paste your API key';
   $('elysium-key').required = !editing;
   $('elysium-key').placeholder = editing ? 'Saved securely · leave blank to keep' : 'els_…';
@@ -101,6 +106,7 @@ function clearProfile() {
   $('profile-uuid').value = '';
   $('install-stremio').href = '#';
   form.reset();
+  $('optional-providers').open = false;
   $('cache-settings').open = false;
   $('metadata-settings').open = false;
   $('aiometadata-url').value = '';
@@ -117,7 +123,8 @@ function showProfile(result) {
   conflicted = false;
   $('reload-button').hidden = true;
   clearCopyFallbacks(); clearPasswords();
-  form.elements.debridProvider.value = result.settings.debridProvider;
+  form.elements.debridProvider.value = result.settings.debridProvider || 'none';
+  $('optional-providers').open = selectedProvider() !== 'none';
   $('language').value = result.settings.language;
   $('max-streams').value = result.settings.maxStreams;
   for (const [key, fallback] of Object.entries(cacheDefaults)) $(`cache-${key}`).value = result.settings.cacheTtl?.[key] ?? fallback;
@@ -189,6 +196,7 @@ for (const [passwordId, confirmId] of [['create-password', 'create-confirm'], ['
   for (const id of [passwordId, confirmId]) $(id).addEventListener('input', () => $(confirmId).setCustomValidity(''));
 }
 $('aiometadata-url').addEventListener('invalid', () => { $('metadata-settings').open = true; });
+$('debrid-key').addEventListener('invalid', () => { $('optional-providers').open = true; });
 $('clear-aiometadata').addEventListener('change', () => {
   if ($('clear-aiometadata').checked) $('aiometadata-url').value = '';
   updateMetadataField();
@@ -227,9 +235,9 @@ form.addEventListener('submit', async event => {
   if (!editing && !matchingPasswords('create-password', 'create-confirm')) return;
   const submittedAccountRevision = accountInputRevision;
   let preservePasswords = false;
-  setBusy(true); status('Checking your accounts and saving your configuration…');
+  setBusy(true); status(selectedProvider() === 'none' ? 'Checking your Elysium account and saving your configuration…' : 'Checking your accounts and saving your configuration…');
   try {
-    const data = { elysiumKey: $('elysium-key').value, debridKey: $('debrid-key').value, debridProvider: selectedProvider(),
+    const data = { elysiumKey: $('elysium-key').value, debridKey: selectedProvider() === 'none' ? '' : $('debrid-key').value, debridProvider: selectedProvider(),
       language: $('language').value, maxStreams: Number($('max-streams').value),
       aiometadataUrl: $('aiometadata-url').value.trim(),
       ...($('clear-aiometadata').checked ? { clearAiometadataUrl: true } : {}),

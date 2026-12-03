@@ -24,7 +24,10 @@ function requireHash(hash) {
 export function validateProfile(input, previous) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new AddonError('INVALID_CONFIG', 'Enter your account details and preferences.', 400);
   let provider;
-  try { provider = providerInfo(input.debridProvider ?? previous?.debridProvider); }
+  // Older clients supplied only an AllDebrid key. New Elysium-only profiles
+  // use direct links, while unrelated edits retain their saved provider.
+  const legacyProvider = typeof input.debridKey === 'string' && input.debridKey.trim() ? 'alldebrid' : 'none';
+  try { provider = providerInfo(input.debridProvider ?? previous?.debridProvider ?? legacyProvider); }
   catch { throw new AddonError('INVALID_CONFIG', 'Choose a supported playback provider.', 400); }
   const key = (name, fallback) => {
     const raw = input[name];
@@ -35,7 +38,8 @@ export function validateProfile(input, previous) {
   };
   const elysiumKey = key('elysiumKey', previous?.elysiumKey);
   if (!/^els_[a-zA-Z0-9_-]+$/.test(elysiumKey)) throw new AddonError('INVALID_CONFIG', 'Use an Elysium API key beginning with els_.', 400);
-  const debridKey = key('debridKey', previous?.debridProvider === provider.id ? previous.debridKey : undefined);
+  const debridKey = provider.id === 'none' ? ''
+    : key('debridKey', previous?.debridProvider === provider.id ? previous.debridKey : undefined);
   const maxStreams = Number(input.maxStreams ?? previous?.maxStreams ?? 30);
   if (!Number.isInteger(maxStreams) || maxStreams < 1 || maxStreams > 100) throw new AddonError('INVALID_CONFIG', 'Choose between 1 and 100 stream options.', 400);
   const language = input.language ?? previous?.language ?? '';
@@ -54,7 +58,7 @@ export function validateProfile(input, previous) {
 
 export function publicProfile(settings) {
   return { debridProvider: settings.debridProvider, maxStreams: settings.maxStreams, language: settings.language,
-    cacheTtl: normalizeCacheTtl(settings.cacheTtl), hasElysiumKey: true, hasDebridKey: true,
+    cacheTtl: normalizeCacheTtl(settings.cacheTtl), hasElysiumKey: true, hasDebridKey: settings.debridProvider !== 'none' && Boolean(settings.debridKey),
     hasAiometadataUrl: Boolean(settings.aiometadataUrl) };
 }
 

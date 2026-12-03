@@ -53,8 +53,10 @@ try {
     await elysium.get('me');
     console.log('Elysium authentication: OK');
     const debrid = createProvider(config);
-    await debrid.checkAccount();
-    console.log(`${providerInfo(config.debridProvider).name} authentication: OK (host access is checked during resolution)`);
+    if (debrid) {
+      await debrid.checkAccount();
+      console.log(`${providerInfo(config.debridProvider).name} authentication: OK (host access is checked during resolution)`);
+    } else console.log('Elysium direct: no extra provider account configured');
     const addon = createAddon(config, { elysium, debrid });
     const { streams } = await addon.streams(type, id);
     console.log(`Stremio stream lookup: ${streams.length} results`);
