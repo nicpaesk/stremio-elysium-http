@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 const form = $('configuration-form');
 const names = { alldebrid: 'AllDebrid', realdebrid: 'Real-Debrid', debridlink: 'Debrid-Link', premiumize: 'Premiumize' };
+const cacheDefaults = Object.freeze({ metadata: 3600, releases: 300, hoster: 1800, playback: 60 });
 const initialHash = new URLSearchParams(location.hash.slice(1));
 let managementToken = initialHash.get('manage') || '';
 let requestedUuid = initialHash.get('profile') || '';
@@ -10,8 +11,8 @@ let busy = false;
 let conflicted = false;
 let action = '';
 const selectedProvider = () => form.elements.debridProvider.value;
-const buttons = ['save-button', 'login-button', 'claim-button', 'logout-button', 'rotate-button', 'password-button', 'delete-button', 'reload-button', 'confirm-action', 'cancel-action', 'new-setup-button', 'show-login-button'];
-const accessButtons = ['save-button', 'rotate-button', 'password-button', 'delete-button'];
+const buttons = ['save-button', 'login-button', 'claim-button', 'logout-button', 'rotate-button', 'password-button', 'delete-button', 'reload-button', 'confirm-action', 'cancel-action', 'new-setup-button', 'show-login-button', 'reset-cache-defaults'];
+const accessButtons = ['save-button', 'rotate-button', 'password-button', 'delete-button', 'reset-cache-defaults'];
 
 function status(message, kind = '') {
   $('status').textContent = message;
@@ -65,6 +66,7 @@ function clearProfile() {
   $('profile-uuid').value = '';
   $('install-stremio').href = '#';
   form.reset();
+  $('cache-settings').open = false;
   $('elysium-key').value = ''; $('debrid-key').value = '';
   clearPasswords(); clearCopyFallbacks();
   if ($('access-dialog').open) $('access-dialog').close();
@@ -78,6 +80,7 @@ function showProfile(result) {
   form.elements.debridProvider.value = result.settings.debridProvider;
   $('language').value = result.settings.language;
   $('max-streams').value = result.settings.maxStreams;
+  for (const [key, fallback] of Object.entries(cacheDefaults)) $(`cache-${key}`).value = result.settings.cacheTtl?.[key] ?? fallback;
   $('elysium-key').value = ''; $('debrid-key').value = '';
   $('login-uuid').value = result.uuid;
   $('legacy-access-note').hidden = true;
@@ -142,6 +145,14 @@ function matchingPasswords(passwordId, confirmId) {
 for (const [passwordId, confirmId] of [['create-password', 'create-confirm'], ['claim-password', 'claim-confirm'], ['new-password', 'new-confirm']]) {
   for (const id of [passwordId, confirmId]) $(id).addEventListener('input', () => $(confirmId).setCustomValidity(''));
 }
+for (const key of Object.keys(cacheDefaults)) {
+  $(`cache-${key}`).addEventListener('invalid', () => { $('cache-settings').open = true; });
+}
+$('reset-cache-defaults').addEventListener('click', () => {
+  if (busy || conflicted) return;
+  for (const [key, value] of Object.entries(cacheDefaults)) $(`cache-${key}`).value = value;
+  status('Cache defaults restored in the form. Save the configuration to apply them.');
+});
 for (const input of form.elements.debridProvider) input.addEventListener('change', () => { $('debrid-key').value = ''; updateKeyFields(); });
 $('new-setup-button').addEventListener('click', () => {
   if (busy) return;
@@ -163,6 +174,7 @@ form.addEventListener('submit', async event => {
   try {
     const data = { elysiumKey: $('elysium-key').value, debridKey: $('debrid-key').value, debridProvider: selectedProvider(),
       language: $('language').value, maxStreams: Number($('max-streams').value),
+      cacheTtl: Object.fromEntries(Object.keys(cacheDefaults).map(key => [key, Number($(`cache-${key}`).value)])),
       ...(editing ? { uuid: profile.uuid, revision: profile.revision } : { password: $('create-password').value, remember: $('create-remember').checked }) };
     const result = await api('/api/profiles', editing ? 'PATCH' : 'POST', data);
     showProfile(result);

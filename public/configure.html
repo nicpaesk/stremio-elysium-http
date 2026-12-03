@@ -78,6 +78,20 @@
               <div><label for="max-streams">Maximum stream options</label><input id="max-streams" name="maxStreams" type="number" min="1" max="100" value="30" required><p class="field-help">Between 1 and 100 per movie or episode.</p></div>
             </div>
           </fieldset>
+          <details id="cache-settings" class="advanced-settings">
+            <summary>Advanced · caching</summary>
+            <div class="advanced-content">
+              <p class="section-description" id="cache-help">Choose how long this add-on reuses lookup results and links. These caches hold no video files. Durations are in seconds; 0 disables a cache.</p>
+              <div class="cache-grid">
+                <div><label for="cache-metadata">Title metadata <span class="optional">seconds</span></label><input id="cache-metadata" name="cacheMetadata" type="number" min="0" max="86400" step="1" value="3600" required aria-describedby="cache-help cache-metadata-help"><p class="field-help" id="cache-metadata-help">Default: 3600 (1 hour). Maximum: 86400 (24 hours).</p></div>
+                <div><label for="cache-releases">Elysium search and releases <span class="optional">seconds</span></label><input id="cache-releases" name="cacheReleases" type="number" min="0" max="86400" step="1" value="300" required aria-describedby="cache-help cache-releases-help"><p class="field-help" id="cache-releases-help">Default: 300 (5 minutes). Maximum: 86400 (24 hours).</p></div>
+                <div><label for="cache-hoster">1Fichier links <span class="optional">seconds</span></label><input id="cache-hoster" name="cacheHoster" type="number" min="0" max="86400" step="1" value="1800" required aria-describedby="cache-help cache-hoster-help"><p class="field-help" id="cache-hoster-help">Default: 1800 (30 minutes). Maximum: 86400 (24 hours).</p></div>
+                <div><label for="cache-playback">Debrid playback URLs <span class="optional">seconds</span></label><input id="cache-playback" name="cachePlayback" type="number" min="0" max="3600" step="1" value="60" required aria-describedby="cache-help cache-playback-help"><p class="field-help" id="cache-playback-help">Default: 60 (1 minute). Maximum: 3600 (1 hour). Longer durations may retain expired playback URLs.</p></div>
+              </div>
+              <button type="button" class="secondary" id="reset-cache-defaults">Restore cache defaults</button>
+              <p class="field-help">Saving a duration change clears your add-on caches. AIOStreams may cache its own results separately.</p>
+            </div>
+          </details>
           <fieldset id="create-password-fields">
             <legend>Protect your configuration</legend>
             <p class="section-description">Choose a password for editing. Your player uses a separate private installation link.</p>

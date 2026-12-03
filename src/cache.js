@@ -11,10 +11,11 @@ export class Cache {
     if (!entry || entry.expires <= this.now()) { this.entries.delete(key); return undefined; }
     return entry.value;
   }
-  set(key, value) {
+  set(key, value, ttlMs = this.ttlMs) {
     this.entries.delete(key);
+    if (ttlMs === 0) return value;
     while (this.entries.size >= this.maxEntries) this.entries.delete(this.entries.keys().next().value);
-    this.entries.set(key, { value, expires: this.now() + this.ttlMs });
+    this.entries.set(key, { value, expires: this.now() + ttlMs });
     return value;
   }
   delete(key) { this.entries.delete(key); }

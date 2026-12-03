@@ -1,4 +1,5 @@
 import { Cache } from './cache.js';
+import { normalizeCacheTtl } from './cache-settings.js';
 import { AddonError } from './errors.js';
 import { Elysium } from './elysium.js';
 import { createProvider, providerInfo } from './providers/index.js';
@@ -6,7 +7,7 @@ import { createRequester, readJson, httpUrl } from './http.js';
 import { parseVideoId, matchTitles, usableRelease, isVideo } from './matching.js';
 
 export const manifest = {
-  id: 'org.nicpaesk.elysium.http', version: '0.4.0', name: 'Elysium HTTP',
+  id: 'org.nicpaesk.elysium.http', version: '0.5.0', name: 'Elysium HTTP',
   description: 'HTTP streams from Elysium, resolved through your selected debrid account.',
   resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
   types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],
@@ -16,15 +17,16 @@ export const manifest = {
 const values = value => Array.isArray(value) ? value.join(', ') : typeof value === 'string' ? value : '';
 const qualityRank = release => Number(`${release.quality} ${release.file_name}`.match(/(2160|1080|720|480)p/i)?.[1] || 0);
 
-export function createAddon(config, { fetchImpl, elysium, debrid, metadata } = {}) {
+export function createAddon(config, { fetchImpl, elysium, debrid, metadata, now = Date.now } = {}) {
   const request = createRequester(fetchImpl);
   const provider = providerInfo(config.debridProvider);
   elysium ||= new Elysium(config.elysiumKey, { fetchImpl, language: config.language });
   debrid ||= createProvider(config, { fetchImpl });
-  const metaCache = new Cache(60 * 60 * 1000);
-  const releaseCache = new Cache(5 * 60 * 1000);
-  const playbackCache = new Cache(60 * 1000, 100);
-  const hosterCache = new Cache(30 * 60 * 1000, 100);
+  const ttl = normalizeCacheTtl(config.cacheTtl);
+  const metaCache = new Cache(ttl.metadata * 1000, 300, now);
+  const releaseCache = new Cache(ttl.releases * 1000, 300, now);
+  const playbackCache = new Cache(ttl.playback * 1000, 100, now);
+  const hosterCache = new Cache(ttl.hoster * 1000, 100, now);
   metadata ||= async (type, imdbId) => {
     const data = await readJson(await request(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`), 'CINEMETA');
     if (!data.meta?.name || (data.meta.imdb_id || data.meta.id) !== imdbId) throw new AddonError('CINEMETA_INVALID_RESPONSE', 'Cinemeta returned invalid title metadata.');

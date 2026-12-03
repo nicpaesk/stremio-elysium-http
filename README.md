@@ -50,6 +50,41 @@ Without **Remember this browser**, the session cookie lasts for the browser sess
 
 There is no email account or password-reset service. You can recover the UUID from the installed add-on's Configure link, but **a forgotten editing password requires a new configuration**. If you also need to disable the inaccessible old setup, revoke its dedicated Elysium/debrid API keys with those services.
 
+## Advanced caching
+
+Open the collapsed **Advanced · caching** section in the configuration editor to choose how long this add-on reuses completed lookup results. All values are whole seconds. The defaults suit normal use; shorter values make more upstream API calls, while longer values can retain older results.
+
+| Setting | Stored result | Default | Allowed range |
+| --- | --- | --- | --- |
+| Metadata | Cinemeta movie/series metadata used to identify a title | `3600` (1 hour) | `0`–`86400` |
+| Releases | Matched Elysium title and release lookup results | `300` (5 minutes) | `0`–`86400` |
+| Hoster links | Elysium's redirect to the underlying hoster link | `1800` (30 minutes) | `0`–`86400` |
+| Playback links | Final HTTP media URLs returned by the debrid provider | `60` (1 minute) | `0`–`3600` |
+
+**`0` disables completed-result caching for that stage.** Simultaneous requests still share work already in progress, so disabling a cache does not submit duplicate requests for the same in-flight lookup. These settings cache metadata and URLs, not video files.
+
+Expiry is checked on the next request; it does not schedule a background refresh. The caches are nested: metadata is consulted only when the release cache misses, and hoster links are consulted only when the playback-link cache misses. Shortening or disabling an inner cache therefore does not bypass a valid result in the outer cache.
+
+The settings are saved inside each encrypted profile as `cacheTtl` (`metadata`, `releases`, `hoster`, `playback`). Profiles created before these controls existed receive the defaults. Saving a change clears only that profile's caches and preserves its manifest URL. Cached results remain isolated between profiles and live only in bounded memory; a restart or eviction can discard them before their chosen lifetime ends.
+
+Keep playback-link caching short unless you have tested your provider: a longer lifetime can return a media URL that the provider has already expired. Reducing hoster-link caching can make Elysium's download endpoint run more often, affecting its download counter. Changing these settings does not change the provider's own caching, link expiry, or delayed-job behavior.
+
+### When used through AIOStreams
+
+AIOStreams has separate caches for upstream stream lists, its processed responses, and resolved stream information. The relevant defaults documented by AIOStreams are:
+
+| AIOStreams setting | Purpose | Default |
+| --- | --- | --- |
+| `STREAM_CACHE_TTL` | Per-add-on stream response cache | `{"*":-1}` (disabled) |
+| `PIPELINE_CACHE_TTL` | Final processed response, including statistics and errors | `0` (disabled) |
+| `JELLYFIN_STREAM_CACHE_TTL` | Resolved streams used by its app/Jellyfin interface | `180` seconds |
+
+These caches hold results and links, not the movie's video bytes. AIOStreams operators can override the defaults. See its [cache settings](https://aiostreams.org/configuration/environment-variables/).
+
+This add-on sends `Cache-Control: private, no-store` and stream responses with `cacheMaxAge: 0`. Those hints do not override AIOStreams' configured cache lifetimes; AIOStreams documents that its operator's settings govern response caching. See [AIOStreams add-on development](https://aiostreams.org/guides/addon-development/).
+
+A cached stream list still contains this add-on's stable playback endpoints. The debrid media URL is resolved when that endpoint is requested, which can include client preloading before the user presses Play. An old list can still retain previous preferences, labels, or release choices. Saving this add-on's profile clears its own caches, not AIOStreams' or the player's caches; refresh or clear those separately if old results remain.
+
 ## Run locally
 
 ```sh
@@ -125,7 +160,7 @@ Each profile has its own Elysium client, provider client and caches. No user's a
 2. Cinemeta supplies metadata. The add-on searches Elysium `/api/v1/titles` by name and matches type and TMDB ID. A unique exact name/year match is used only when a comparable ID is unavailable; conflicting IDs are rejected.
 3. It reads matching `/api/v1/ddls` pages and filters series releases to the requested episode. `S01E02` and `1x02` filenames are supported; season packs, multi-episode releases, and known archives are excluded.
 4. The player receives quality, languages, size and private playback URLs. Listing streams does not unlock links or increment download counts.
-5. On playback, the add-on captures Elysium’s download redirect **without forwarding its bearer token**, sends the 1Fichier link to the selected debrid provider, and redirects the player to the resolved media URL.
+5. When a playback endpoint is requested, the add-on captures Elysium’s download redirect **without forwarding its bearer token**, sends the 1Fichier link to the selected debrid provider, and redirects the player to the resolved media URL. A client's preload request can trigger this before Play is pressed; merely listing stream options does not.
 
 | Provider | Resolution workflow |
 | --- | --- |
@@ -136,7 +171,7 @@ Each profile has its own Elysium client, provider client and caches. No user's a
 
 There is no automatic provider/account fallback. The provider must return one unambiguous directly playable video file. Archives, password-protected links and season-pack browsing are not supported. Releases with no filename extension can appear as options, but the resolved file must have a supported video extension. When matching is uncertain, no streams are returned.
 
-Elysium’s download endpoint increments `downloads_count` and records an activity entry according to its documentation. Playback resolution triggers that endpoint. Release lookups are cached for five minutes and resolved URLs for one minute; concurrent requests share work **within one profile**. Profile instances are retained for 30 minutes in a bounded cache of 100 instances. Restart or eviction loses their caches and pending jobs. AllDebrid and Debrid-Link processing jobs are polled every five seconds for up to 25 seconds per request; selecting the stream again resumes a retained job. Pending IDs last at most 30 minutes (AllDebrid) or 24 hours (Debrid-Link), subject to profile-cache eviction. Provider request latency can extend the polling window. Authenticated responses use `private, no-store`.
+Elysium’s download endpoint increments `downloads_count` and records an activity entry according to its documentation. Playback resolution calls it when no hoster link is cached. Completed lookup lifetimes are configurable under [Advanced caching](#advanced-caching); concurrent requests share work **within one profile**. The server retains at most 100 profile instances in memory. An instance expires after being idle for the greater of 30 minutes and its longest configured cache lifetime; using it renews that idle period. Restart or eviction loses its caches and pending jobs, even when a longer lookup lifetime was selected. AllDebrid and Debrid-Link processing jobs are polled every five seconds for up to 25 seconds per request; selecting the stream again resumes a retained job. Pending IDs last at most 30 minutes (AllDebrid) or 24 hours (Debrid-Link), subject to profile-cache eviction. Provider request latency can extend the polling window. Authenticated responses use `private, no-store`.
 
 ## Verify
 
@@ -144,7 +179,7 @@ Elysium’s download endpoint increments `downloads_count` and records an activi
 npm run check
 ```
 
-The offline tests cover provider contracts, matching, pagination, delayed jobs, redirects, separate-account caches, encrypted persistence, password hashing, scoped sessions and expiry, stable-URL edits, explicit link regeneration, in-flight changes/revocation, origin checks, request limits, legacy profile migration, and single-account mode. GitHub Actions runs the same checks without account secrets. These tests use mock providers and do not replace the live checklist above.
+The offline tests cover provider contracts, matching, pagination, delayed jobs, redirects, separate-account caches and configurable lifetimes, encrypted persistence, password hashing, scoped sessions and expiry, stable-URL edits, explicit link regeneration, in-flight changes/revocation, origin checks, request limits, legacy profile migration, and single-account mode. GitHub Actions runs the same checks without account secrets. These tests use mock providers and do not replace the live checklist above.
 
 For a saved profile, put its private URL in `SMOKE_MANIFEST_URL` in your local `.env`, start/reach the server, then:
 

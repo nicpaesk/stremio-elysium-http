@@ -10,6 +10,7 @@ import { ProfileStore } from '../src/profiles.js';
 
 const password = 'testing-password-one';
 const nextPassword = 'testing-password-two';
+const defaultCacheTtl = Object.freeze({ metadata: 3600, releases: 300, hoster: 1800, playback: 60 });
 const details = { elysiumKey: 'els_user_one_secret', debridKey: 'debrid_one_secret', debridProvider: 'alldebrid', language: '', maxStreams: 30 };
 const tokenOf = result => new URL(result.manifestUrl).pathname.split('/')[1];
 const cookieOf = response => response.headers.get('set-cookie')?.split(';')[0];
@@ -361,6 +362,7 @@ test('claiming an original management link retains installation access and perma
   const legacy = await original.json();
   assertPrivate(legacy);
   assert.equal(legacy.legacy, true);
+  assert.deepEqual(legacy.settings.cacheTtl, defaultCacheTtl);
   assert.equal(legacy.uuid, uuid);
   assert.equal(legacy.manifestUrl, expectedManifest);
   assert.equal((await f.request('/api/profiles', 'PATCH', { uuid, revision: legacy.revision, managementToken, language: 'French' })).status, 401);
@@ -369,6 +371,7 @@ test('claiming an original management link retains installation access and perma
   const profile = await claimed.json(), cookie = cookieOf(claimed);
   assertPrivate(profile);
   assert.equal(profile.legacy, false);
+  assert.deepEqual(profile.settings.cacheTtl, defaultCacheTtl);
   assert.equal(profile.uuid, uuid);
   assert.equal(profile.manifestUrl, expectedManifest);
   assert.ok(cookie);
@@ -395,4 +398,105 @@ test('signing in with an existing browser cookie replaces that session, includin
   // Signing out the previous browser session does not revoke a separate browser's session.
   assert.equal((await f.session(b.cookie, b.profile.uuid)).status, 200);
   assert.equal((await f.request(`/${tokenOf(a.profile)}/manifest.json`)).status, 200);
+});
+
+
+test('new profiles receive default cache durations and partial creation overrides', async t => {
+  const f = await fixture(t);
+  const defaults = await f.create();
+  assert.deepEqual(defaults.profile.settings.cacheTtl, defaultCacheTtl);
+  const custom = await f.create({ ...details, cacheTtl: { playback: 0 } });
+  assert.deepEqual(custom.profile.settings.cacheTtl, { ...defaultCacheTtl, playback: 0 });
+  assert.deepEqual((await (await f.session(custom.cookie)).json()).settings.cacheTtl, { ...defaultCacheTtl, playback: 0 });
+});
+
+test('custom cache durations including zero survive sign-in and partial saves without changing the manifest', async t => {
+  const f = await fixture(t);
+  const cacheTtl = { metadata: 7200, releases: 0, hoster: 900, playback: 0 };
+  const created = await f.create({ ...details, cacheTtl });
+  const { profile } = created;
+  assert.deepEqual(profile.settings.cacheTtl, cacheTtl);
+  assert.deepEqual(f.verified.at(-1).cacheTtl, cacheTtl);
+  assert.deepEqual((await (await f.session(created.cookie, profile.uuid)).json()).settings.cacheTtl, cacheTtl);
+  const login = await f.request('/api/login', 'POST', { uuid: profile.uuid, password });
+  assert.equal(login.status, 200);
+  assert.deepEqual((await login.json()).settings.cacheTtl, cacheTtl);
+  const cookie = cookieOf(login);
+  const response = await f.request('/api/profiles', 'PATCH', {
+    uuid: profile.uuid, revision: profile.revision, cacheTtl: { releases: 120 },
+  }, cookie);
+  assert.equal(response.status, 200, await response.clone().text());
+  const saved = await response.json();
+  const expected = { ...cacheTtl, releases: 120 };
+  assert.deepEqual(saved.settings.cacheTtl, expected);
+  assert.equal(saved.manifestUrl, profile.manifestUrl);
+  assert.ok(saved.revision > profile.revision);
+  assert.deepEqual(f.verified.at(-1).cacheTtl, expected);
+  // An unrelated preference change must not restore default cache durations.
+  const unrelated = await f.request('/api/profiles', 'PATCH', {
+    uuid: profile.uuid, revision: saved.revision, language: 'French',
+  }, cookie);
+  assert.equal(unrelated.status, 200);
+  const final = await unrelated.json();
+  assert.deepEqual(final.settings.cacheTtl, expected);
+  assert.equal(final.manifestUrl, profile.manifestUrl);
+  assert.deepEqual((await (await f.session(cookie)).json()).settings.cacheTtl, expected);
+});
+
+test('cache-duration limits accept their upper bounds and invalid edits leave saved settings untouched', async t => {
+  const f = await fixture(t);
+  const cacheTtl = { metadata: 86400, releases: 86400, hoster: 86400, playback: 3600 };
+  const { profile, cookie } = await f.create({ ...details, cacheTtl });
+  assert.deepEqual(profile.settings.cacheTtl, cacheTtl);
+  const invalid = [
+    null, [], '60', 60, true, { unknown: 60 },
+    { metadata: -1 }, { releases: -1 }, { hoster: -1 }, { playback: -1 },
+    { metadata: 86401 }, { releases: 86401 }, { hoster: 86401 }, { playback: 3601 },
+    { metadata: 1.5 }, { releases: '30' }, { hoster: true }, { playback: null },
+    { playback: [] }, { metadata: {} },
+  ];
+  const checksBefore = f.verified.length;
+  for (const value of invalid) {
+    const response = await f.request('/api/profiles', 'PATCH', {
+      uuid: profile.uuid, revision: profile.revision, cacheTtl: value,
+    }, cookie);
+    assert.equal(response.status, 400, `cacheTtl=${JSON.stringify(value)}: ${await response.clone().text()}`);
+  }
+  assert.equal(f.verified.length, checksBefore);
+  const retained = await (await f.session(cookie)).json();
+  assert.deepEqual(retained.settings, profile.settings);
+  assert.equal(retained.revision, profile.revision);
+  assert.equal(retained.manifestUrl, profile.manifestUrl);
+});
+
+test('long configured cache durations survive the hosted instance cache and active use refreshes retention', async t => {
+  let now = 0;
+  // Control only the hosted instance clock. Recreating the add-on would discard
+  // its still-valid inner cache and cause another upstream release request.
+  const f = await fixture(t, { now: () => now });
+  const { profile, cookie } = await f.create({ ...details, cacheTtl: { metadata: 7200 } });
+  const streamPath = `/${tokenOf(profile)}/stream/movie/tt0133093.json`;
+  const requestStreams = async () => {
+    const response = await f.request(streamPath);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const releaseCalls = () => f.calls.filter(([kind]) => kind === 'releases').length;
+  await requestStreams();
+  assert.equal(releaseCalls(), 1);
+  for (const minutes of [31, 91, 151]) {
+    now = minutes * 60 * 1000;
+    await requestStreams();
+    assert.equal(releaseCalls(), 1, 'active profiles must retain the configured two-hour cache window');
+  }
+  now = 272 * 60 * 1000;
+  await requestStreams();
+  assert.equal(releaseCalls(), 2, 'an inactive profile can be evicted after its configured cache window');
+  const saved = await f.request('/api/profiles', 'PATCH', {
+    uuid: profile.uuid, revision: profile.revision, cacheTtl: { metadata: 60 }, language: 'French',
+  }, cookie);
+  assert.equal(saved.status, 200);
+  assert.equal((await saved.json()).manifestUrl, profile.manifestUrl);
+  assert.match((await requestStreams()).streams[0].title, /French/);
+  assert.equal(releaseCalls(), 3, 'saving settings must discard the previous instance even with a long cache duration');
 });

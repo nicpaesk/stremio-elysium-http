@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProfileStore, validateProfile } from '../src/profiles.js';
+import { DEFAULT_CACHE_TTL } from '../src/cache-settings.js';
 import { loadConfig } from '../src/config.js';
 import { RateLimit, clientAddress } from '../src/limits.js';
 
@@ -198,7 +199,7 @@ test('sessions expire, are individually revocable, bounded per profile and remov
 });
 
 test('profile validation retains hidden keys only for the same provider and whitelists settings', () => {
-  assert.deepEqual(validateProfile({ elysiumKey: '', debridKey: '', language: ' French ', injected: 'ignored' }, settings), { ...settings, language: 'French' });
+  assert.deepEqual(validateProfile({ elysiumKey: '', debridKey: '', language: ' French ', injected: 'ignored' }, settings), { ...settings, language: 'French', cacheTtl: DEFAULT_CACHE_TTL });
   assert.throws(() => validateProfile({ debridProvider: 'realdebrid', debridKey: '' }, settings), { status: 400 });
   assert.equal(validateProfile({ debridProvider: 'real-debrid', debridKey: 'new-key' }, settings).debridProvider, 'realdebrid');
   for (const change of [{ debridProvider: 'unknown' }, { elysiumKey: 'bad' }, { debridKey: 'a\nb' }, { maxStreams: 101 }, { maxStreams: 1.5 }, { language: ['French'] }]) {

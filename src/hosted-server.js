@@ -2,6 +2,7 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createAddon, manifest } from './addon.js';
 import { Cache } from './cache.js';
+import { normalizeCacheTtl } from './cache-settings.js';
 import { AddonError, publicError } from './errors.js';
 import { Elysium } from './elysium.js';
 import { createProvider } from './providers/index.js';
@@ -55,7 +56,7 @@ export function createHostedServer(config, options = {}) {
     await new Elysium(settings.elysiumKey).get('me');
     await createProvider(settings).checkAccount();
   });
-  const cache = new Cache(30 * 60 * 1000, 100);
+  const cache = new Cache(30 * 60 * 1000, 100, options.now || Date.now);
   const cacheKey = profile => `${profile.uuid}:${profile.revision}`;
   const createLimit = new RateLimit(10, 10 * 60 * 1000);
   const manageLimit = new RateLimit(60, 10 * 60 * 1000);
@@ -255,8 +256,11 @@ export function createHostedServer(config, options = {}) {
       let addon = cache.get(cacheKey(profile));
       if (!addon) {
         addon = addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl, addonToken: installToken });
-        cache.set(cacheKey(profile), addon);
       }
+      // Keep active instances at least as long as their longest cache duration.
+      // The 100-profile bound still permits eviction under memory pressure.
+      const idleTtl = Math.max(1800, ...Object.values(normalizeCacheTtl(profile.settings.cacheTtl))) * 1000;
+      cache.set(cacheKey(profile), addon, idleTtl);
       if (manifestRoute) return send(200, { ...addon.manifest, behaviorHints: { ...addon.manifest.behaviorHints, configurable: true, configurationRequired: false } });
       if (streamRoute) {
         const result = req.method === 'HEAD' ? {} : await addon.streams(parts[1], parts[2].slice(0, -5));
