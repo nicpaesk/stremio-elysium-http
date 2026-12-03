@@ -4,6 +4,8 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeAiometadataUrl, requestMetadataJson } from '../src/metadata-url.js';
+import { createRuntime } from '../src/runtime.js';
+import { runWithContext } from '../src/work.js';
 
 const MANIFEST = 'https://metadata.example.com/private-config/manifest.json';
 const ENDPOINT = 'https://metadata.example.com/private-config/meta/movie/tt1234.json';
@@ -198,4 +200,44 @@ test('metadata timeout closes an unresponsive connected request', async () => {
     resolver: async () => PUBLIC, requestImpl, timeoutMs: 10,
   }), { code: 'AIOMETADATA_TIMEOUT', status: 503 });
   assert.equal(calls[0].request.destroyed, true);
+});
+
+test('pinned metadata transport joins the shared upstream queue and cancels before connecting', async () => {
+  const runtime = createRuntime({ upstreamMaxConcurrent: 1 });
+  const release = await runtime.upstream.acquire();
+  const controller = new AbortController();
+  const { calls, requestImpl } = transport();
+  const operation = runWithContext({ runtime, signal: controller.signal }, () => requestMetadataJson(ENDPOINT, {
+    resolver: async () => PUBLIC, requestImpl,
+  }));
+  assert.equal(runtime.upstream.queue.length, 1);
+  const rejected = assert.rejects(operation, { name: 'AbortError' });
+  controller.abort();
+  await rejected;
+  assert.equal(runtime.upstream.queue.length, 0);
+  assert.equal(calls.length, 0);
+  release();
+  assert.equal(runtime.upstream.active, 0);
+});
+
+test('pinned metadata transport honors operation cancellation and cumulative response limits', async () => {
+  const runtime = createRuntime();
+  const controller = new AbortController();
+  const hanging = transport({ hang: true });
+  const operation = runWithContext({ runtime, signal: controller.signal }, () => requestMetadataJson(ENDPOINT, {
+    resolver: async () => PUBLIC, requestImpl: hanging.requestImpl,
+  }));
+  await sleep(0);
+  const rejected = assert.rejects(operation, { name: 'AbortError' });
+  controller.abort();
+  await rejected;
+  assert.equal(hanging.calls[0].request.destroyed, true);
+  assert.equal(runtime.upstream.active, 0);
+
+  const small = transport({ chunks: ['{"x":1}'] });
+  await runWithContext({ runtime, responseBudget: { used: 0, max: 10 } }, async () => {
+    await requestMetadataJson(ENDPOINT, { resolver: async () => PUBLIC, requestImpl: small.requestImpl });
+    await assert.rejects(requestMetadataJson(ENDPOINT, { resolver: async () => PUBLIC, requestImpl: small.requestImpl }), { code: 'WORK_RESPONSE_LIMIT' });
+  });
+  assert.equal(runtime.upstream.active, 0);
 });

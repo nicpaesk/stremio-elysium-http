@@ -125,7 +125,9 @@ Select **1Fichier Premium** to use your own 1Fichier account directly, without a
 
 The rclone comparison needs care: its 1Fichier backend obtains a fresh download token on each [object open](https://github.com/rclone/rclone/blob/d6ae4141c4c3cd3ec30eab56614e825cb3f1d788/backend/fichier/object.go#L80-L99), sending [`single: 1` in its token request](https://github.com/rclone/rclone/blob/d6ae4141c4c3cd3ec30eab56614e825cb3f1d788/backend/fichier/api.go#L115-L134). A [2026 rclone issue comment](https://github.com/rclone/rclone/issues/8331#issuecomment-3821903743) reports an API `403` flood/IP-lock error in a listing/upload context. That is evidence of API flood protection, not proof that repeated byte-range seeks against one existing media URL receive the same treatment. No current numerical request threshold or fixed download-token lifetime has been established by this project's testing.
 
-The adapter serializes native API calls, spaces their starts by at least 2.5 seconds, allows at most four queued calls and cancels queued work after 15 seconds. Successful account checks are reused for up to ten minutes by API-key fingerprint, with subscription expiry rechecked; this cache is managed separately from the four user cache controls. A flood response starts a shared ten-minute cooldown. Other HTTP `429` responses use `Retry-After`, bounded between 30 seconds and one hour; cooldown responses return HTTP `503` with the remaining wait in `Retry-After`. **These are conservative policies of this add-on, not advertised 1Fichier quotas or guarantees.** Coordination is process-local; multiple replicas sharing an outbound IP would need external coordination.
+The adapter serializes calls **per 1Fichier account**, with 2.5 seconds between starts by default, at most four waiting calls per account, and a 15-second queue deadline. Different accounts can run concurrently within the shared limits of eight active and 64 queued native calls. These defaults are controlled by `ONEFICHIER_ACCOUNT_INTERVAL_MS`, `ONEFICHIER_MAX_CONCURRENT`, and `ONEFICHIER_MAX_QUEUED`; increasing them does not grant additional provider quota. Successful account checks are reused for up to ten minutes by API-key fingerprint, with subscription expiry rechecked; this cache is managed separately from the four user cache controls.
+
+An explicit **User Locked** response pauses the affected account. **IP Locked**, generic flood responses, and `429` responses without an explicit user-only scope pause the shared native queue. An explicit user-only lock stays account-scoped even when returned with HTTP `429`. Flood cooldowns last at least ten minutes; other `429` responses use `Retry-After`, bounded between 30 seconds and one hour. Cooldown responses return HTTP `503` with the remaining wait in `Retry-After`. **These are conservative policies of this add-on, not advertised 1Fichier quotas or guarantees.** Coordination is process-local; multiple replicas sharing an outbound IP would need external coordination.
 
 The native adapter requests reusable HTTPS links with **`single: 0`, `no_ssl: 0`, and `cdn: 0`**, accepts only HTTPS media URLs, and does not automatically fall back to paid CDN traffic. Server, VPN and proxy addresses may be subject to different provider restrictions from a direct home connection. If your account or network is rejected, the add-on reports the failure; it does not bypass the restriction or silently change billing mode. Test the exact server and playback route you intend to use.
 
@@ -163,20 +165,57 @@ Account checks and link resolution originate from your server. AllDebrid may req
 
 ## Operator settings
 
+Change these values in `.env` and restart the process. The existing Docker Compose `env_file` passes them through without a Compose-file change.
+
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `APP_MODE` | `multi` for the configuration website, `single` for legacy personal use | `multi` unless an existing `ADDON_TOKEN` is set |
 | `CONFIG_ENCRYPTION_KEY` | Stable 32-byte key encoded as 64 hex characters | Required in multi mode |
 | `DATA_DIR` | Persistent writable SQLite directory | `./data`; `/app/data` in Docker |
 | `MAX_PROFILES` | Maximum saved configurations in the database | `10000` |
-| `PROFILE_CACHE_MAX_ENTRIES` | Maximum retained in-memory profile instances in multi mode; integer `1`–`100000`; restart to apply | `100` |
+| `PROFILE_CACHE_MAX_ENTRIES` | Maximum retained in-memory profile instances in multi mode; integer `1`–`100000` | `100` |
 | `PUBLIC_BASE_URL` | Exact public HTTPS origin; HTTP allowed on localhost in multi mode | `http://localhost:7000` |
 | `HOST`, `PORT` | Listening interface and port | `0.0.0.0`, `7000` |
 | `TRUST_PROXY_HOPS` | Number of trusted reverse proxies, from 0 to 5 | `0` |
 
-`PROFILE_CACHE_MAX_ENTRIES` controls how many profile instances the process retains, independently of `MAX_PROFILES` (stored configurations) and each profile's cache lifetimes. Evicted instances are recreated on their next request with empty caches, and their pending provider jobs can be lost. This setting is neither a global RAM limit nor a concurrent-work limit. For roughly 1,000 active users, `1000`, or `1500` for some headroom, is a starting point for load testing—not a capacity guarantee. Raising it allows more cache state to remain in RAM. Change it in `.env` and restart the process; the existing Docker Compose `env_file` passes it through without a Compose-file change. It has no effect in single-account mode.
+### Cache retention and memory
 
-Profile creation is limited to 10 attempts per IP per 10 minutes; management requests to 60 per 10 minutes; add-on requests to 240 per minute. Sign-in and current-password checks share a limit of 30 attempts per IP per 15 minutes. A separate UUID/IP limit allows five failed password attempts in that window and resets after successful verification. At most four scrypt operations run concurrently (about 128 MiB of working memory in total), alongside a limit of 20 upstream account-verification operations. Without correct trusted-proxy settings, users behind a proxy share its rate limit. Configure additional hosting-level limits as needed for your audience.
+`PROFILE_CACHE_MAX_ENTRIES` controls how many profile instances the process retains, independently of `MAX_PROFILES` (stored configurations) and each profile's four cache lifetimes. Evicted instances are recreated on their next request with empty lookup caches. AllDebrid and Debrid-Link pending jobs are retained separately, so profile-cache eviction no longer loses those jobs. The profile-instance setting has no effect in single-account mode.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `CACHE_MAX_MB` | Budget for estimated retained cache data, measured as serialized data plus overhead | `128` |
+| `PENDING_JOB_MAX_ENTRIES` | Maximum retained AllDebrid/Debrid-Link job records in the shared process registry | `10000` |
+
+`CACHE_MAX_MB` is **not a hard process-RAM/RSS limit**. Live requests, queues, parsed objects, SQLite, password hashing, and runtime overhead also use memory. Entry counts and the cache-data budget bound different parts of retained state; neither replaces a concurrency limit. Reaching a cache budget or entry limit can shorten a user's selected cache lifetime.
+
+For roughly 1,000 active users, `PROFILE_CACHE_MAX_ENTRIES=1000`, or `1500` for some headroom, is a starting point for load testing, **not a capacity guarantee**. Higher retention allows more cache state to remain in RAM within the cache budget. Measure process RSS, response latency, concurrent and queued work, `429`/`503` rates, and upstream usage under the expected mix of searches and playback before raising limits. Separate user API keys keep account quotas separate, but the process still shares memory, bandwidth, and an outbound IP; providers may enforce IP-wide limits too. `/health` remains an availability check; there is no built-in metrics endpoint, so collect these measurements with your hosting and load-test tools.
+
+### Work and upstream limits
+
+The cache-data budget, pending-job registry, work limits, upstream limits, deadlines, and native 1Fichier controls apply in both application modes. The profile-instance retention setting and the two request-rate settings below apply only in multi mode.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `WORK_MAX_CONCURRENT` | Maximum active application work | `64` |
+| `WORK_MAX_QUEUED` | Maximum application work waiting for admission | `256` |
+| `WORK_MAX_RESPONSE_BYTES` | Cumulative upstream response-body budget per search, playback resolution, or account verification | `8388608` (8 MiB) |
+| `PROFILE_MAX_CONCURRENT` | Maximum active or queued search/play/verification operations for one profile; excess operations receive `503` | `4` |
+| `SEARCH_TIMEOUT_MS` | Search deadline in milliseconds | `45000` |
+| `PLAY_TIMEOUT_MS` | Playback-resolution deadline in milliseconds | `60000` |
+| `VERIFY_TIMEOUT_MS` | Upstream account-verification deadline in milliseconds | `45000` |
+| `UPSTREAM_MAX_CONCURRENT` | Maximum active upstream HTTP requests | `64` |
+| `UPSTREAM_MAX_QUEUED` | Maximum upstream HTTP requests waiting for admission | `256` |
+| `UPSTREAM_MAX_RESPONSE_BYTES` | Maximum accepted upstream response body | `2097152` (2 MiB) |
+| `PROFILE_REQUESTS_PER_MINUTE` | Request allowance for each valid profile in multi mode | `240` |
+| `IP_REQUESTS_PER_MINUTE` | Broad IP guard before profile authentication in multi mode | `120000` |
+| `ONEFICHIER_MAX_CONCURRENT` | Shared native 1Fichier API concurrency | `8` |
+| `ONEFICHIER_MAX_QUEUED` | Shared native 1Fichier API queue capacity | `64` |
+| `ONEFICHIER_ACCOUNT_INTERVAL_MS` | Minimum time between native API starts for the same account | `2500` |
+
+These controls bound admitted work and waiting requests rather than promising a fixed number of users. The per-profile limit bounds each profile's share of active and queued search/play work and authenticated account checks. A full queue or exceeded per-profile concurrency limit returns a retryable `503`; exceeding a request-rate allowance returns `429`. The per-profile request allowance replaces the former 240-request-per-IP streaming limit, so users behind the same gateway do not all share that small allowance. The broad pre-authentication IP guard still applies. `UPSTREAM_MAX_RESPONSE_BYTES` limits each response, while `WORK_MAX_RESPONSE_BYTES` counts response bytes across nested calls and pagination for the entire operation. The cumulative byte budget bounds downloaded response data, not process RSS or the expanded size of parsed objects.
+
+Profile creation remains limited to 10 attempts per IP per 10 minutes. Authenticated management requests are limited to 60 per UUID per 10 minutes; unauthenticated management requests use a separate limit of 60 per IP per 10 minutes. Legacy management-token read/claim requests retain both the IP and UUID limits. Sign-in allows 30 attempts per IP per 15 minutes, plus five failed attempts per UUID/IP pair in that window. Authenticated current-password checks have a separate allowance of five failed attempts per UUID per 15 minutes. The failed-password counters reset after successful verification. At most four scrypt operations run concurrently (about 128 MiB of working memory in total), alongside a limit of 20 upstream account-verification operations. Correct `TRUST_PROXY_HOPS` settings remain necessary for IP-based controls behind a proxy.
 
 ## Privacy and account separation
 
@@ -186,7 +225,7 @@ The browser receives an `HttpOnly`, `SameSite=Strict` session cookie. HTTPS adds
 
 Encryption protects stored data, but the running server must decrypt keys to contact providers. **Users must trust the instance operator and hosting platform.** HTTPS protects submitted credentials in transit. Keep the installation URL private: anyone with it can request streams through that user's accounts, though it does not authorize editing. Keep the editing password private too: an authenticated editor can change settings, retrieve or regenerate the installation link, or delete the profile. Raw API keys, the saved AIOMetadata URL, and password hashes are never returned by the profile API.
 
-Each profile has its own Elysium client, provider client, search caches and playback caches. No user's authenticated releases, pending provider jobs, or resolved media URLs are shared with another profile. Native 1Fichier shares only API pacing and successful account-check expiry for the same credential, indexed by its hash. Saved changes increment a revision and invalidate the affected cached add-on. The server checks profile validity on every authenticated request and checks the revision again after stream lookup or playback resolution, so an in-flight request using an obsolete or revoked profile cannot return its result. Concurrent stale edits are rejected instead of overwriting newer settings. Application logs contain sanitized error codes only. `.env`, keys, databases and local data are excluded from Git; Docker copies only application files.
+Each profile has its own Elysium client, provider client, search caches and playback caches. Lookup and playback caches remain isolated between profiles. The separate AllDebrid/Debrid-Link job registry is keyed by provider, account-credential hash and source-link hash: different accounts cannot reuse one another's jobs, while profiles using the same account and source can share an in-flight job and receive the same resolved URL. Native 1Fichier shares account pacing and successful account-check expiry for the same credential, indexed by its hash, with an additional process-wide concurrency limit and IP cooldown. Saved changes increment a revision and invalidate the affected cached add-on. The server checks profile validity on every authenticated request and checks the revision again after stream lookup or playback resolution, so an in-flight request using an obsolete or revoked profile cannot return its result. Concurrent stale edits are rejected instead of overwriting newer settings. Application logs contain sanitized error codes only. `.env`, keys, databases and local data are excluded from Git; Docker copies only application files.
 
 ## Playback workflow
 
@@ -206,7 +245,9 @@ Each profile has its own Elysium client, provider client, search caches and play
 
 There is no automatic provider/account fallback. The provider must return one unambiguous directly playable video file. Archives, password-protected links and season-pack browsing are not supported. Releases with no filename extension can appear as options, but the resolved file must have a supported video extension. When matching is uncertain, no streams are returned.
 
-Elysium’s download endpoint increments `downloads_count` and records an activity entry according to its documentation. Playback resolution calls it when no hoster link is cached. Completed lookup lifetimes are configurable under [Advanced caching](#advanced-caching); concurrent requests share work **within one profile**. The server retains at most `PROFILE_CACHE_MAX_ENTRIES` profile instances in memory (default `100`). An instance expires after being idle for the greater of 30 minutes and its longest configured cache lifetime; using it renews that idle period. Restart or eviction loses its caches and pending jobs, even when a longer lookup lifetime was selected. AllDebrid and Debrid-Link processing jobs are polled every five seconds for up to 25 seconds per request; selecting the stream again resumes a retained job. Pending IDs last at most 30 minutes (AllDebrid) or 24 hours (Debrid-Link), subject to profile-cache eviction. Provider request latency can extend the polling window. Authenticated responses use `private, no-store`.
+Elysium’s download endpoint increments `downloads_count` and records an activity entry according to its documentation. Playback resolution calls it when no hoster link is cached. Completed lookup lifetimes are configurable under [Advanced caching](#advanced-caching); concurrent requests share work **within one profile**. The server retains at most `PROFILE_CACHE_MAX_ENTRIES` profile instances in memory (default `100`). An instance expires after being idle for the greater of 30 minutes and its longest configured cache lifetime; using it renews that idle period. Restart or eviction loses its lookup caches, even when a longer lookup lifetime was selected. Authenticated responses use `private, no-store`.
+
+AllDebrid and Debrid-Link processing jobs are held separately from profile instances. Selecting the stream again resumes a retained job, including after profile-cache eviction. Job records last at most 30 minutes for AllDebrid or 24 hours for Debrid-Link; restarting the process loses these in-memory records. The registry is bounded separately by `PENDING_JOB_MAX_ENTRIES`, validates the size of retained job fields, and does not evict unexpired jobs to admit new ones. These operational records are outside `CACHE_MAX_MB`. If a submission fails ambiguously after it may have reached the provider, a five-minute marker prevents an immediate duplicate submission. It cannot determine whether the provider accepted that request. Polling, queue waits and upstream calls remain subject to the playback deadline.
 
 ## Verify
 

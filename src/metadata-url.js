@@ -2,6 +2,7 @@ import { lookup as resolveHost } from 'node:dns/promises';
 import { Agent, request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { AddonError } from './errors.js';
+import { chargeResponseBytes, currentContext, currentSignal, runWithContext } from './work.js';
 
 const MAX_URL_LENGTH = 4096;
 const MAX_REQUEST_URL_LENGTH = 8192;
@@ -103,7 +104,19 @@ function upstreamError(code = 'UNREACHABLE', status = 502) {
  * These dependencies and smaller timeoutMs/maxBytes limits are injectable for
  * tests. The deadline covers DNS, connection, and the complete response body.
  */
-export async function requestMetadataJson(value, {
+export async function requestMetadataJson(value, options = {}) {
+  const context = currentContext();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(upstreamError('TIMEOUT', 503)), options.timeoutMs ?? TIMEOUT_MS);
+  const signal = AbortSignal.any([controller.signal, currentSignal()].filter(Boolean));
+  const run = () => runWithContext({ ...context, signal }, () => requestMetadataBody(value, {
+    ...options, maxBytes: Math.min(options.maxBytes ?? MAX_BODY_BYTES, context.runtime?.maxResponseBytes ?? MAX_BODY_BYTES),
+  }));
+  try { return await (context.runtime ? context.runtime.upstream.run(run, signal) : run()); }
+  finally { clearTimeout(timer); }
+}
+
+async function requestMetadataBody(value, {
   resolver = resolveHost,
   requestImpl = httpsRequest,
   timeoutMs = TIMEOUT_MS,
@@ -118,15 +131,20 @@ export async function requestMetadataJson(value, {
   }
   return new Promise((resolve, reject) => {
     let settled = false, req, response, agent;
+    const signal = currentSignal();
+    const abort = () => finish(signal.reason || upstreamError('TIMEOUT', 503));
     const finish = (error, data) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       if (error) { response?.destroy(); req?.destroy(); }
       agent?.destroy();
       if (error) reject(error); else resolve(data);
     };
     const timer = setTimeout(() => finish(upstreamError('TIMEOUT', 503)), timeoutMs);
+    if (signal?.aborted) { abort(); return; }
+    signal?.addEventListener('abort', abort, { once: true });
     (async () => {
       let addresses;
       try { addresses = await resolver(url.hostname, { all: true, verbatim: true }); }
@@ -172,6 +190,7 @@ export async function requestMetadataJson(value, {
             if (settled) return;
             bytes += chunk.length;
             if (bytes > maxBytes) { finish(upstreamError('RESPONSE_TOO_LARGE')); return; }
+            try { chargeResponseBytes(chunk.length); } catch (error) { finish(error); return; }
             chunks.push(chunk);
           });
           incoming.on('end', () => {

@@ -1,6 +1,7 @@
 import { httpUrl } from './http.js';
 import { providerInfo } from './providers/index.js';
 import { normalizeAiometadataUrl } from './metadata-url.js';
+import { loadRuntimeSettings } from './runtime-settings.js';
 
 export function loadConfig(env = process.env) {
   const mode = env.APP_MODE || (env.ADDON_TOKEN ? 'single' : 'multi');
@@ -11,7 +12,7 @@ export function loadConfig(env = process.env) {
   if (!base || base.search || base.hash || base.pathname !== '/') throw new Error('PUBLIC_BASE_URL must be an HTTP(S) origin without a path, query, or fragment.');
   const maxStreams = Number(env.MAX_STREAMS || 30);
   if (!Number.isInteger(maxStreams) || maxStreams < 1 || maxStreams > 100) throw new Error('MAX_STREAMS must be between 1 and 100.');
-  const common = { mode, host: env.HOST || '0.0.0.0', port, publicBaseUrl: base.origin };
+  const common = { mode, host: env.HOST || '0.0.0.0', port, publicBaseUrl: base.origin, ...loadRuntimeSettings(env) };
   if (mode === 'multi') {
     if (base.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)) throw new Error('Multi-user hosting requires an HTTPS PUBLIC_BASE_URL (HTTP is allowed for localhost development).');
     if (!/^[a-fA-F0-9]{64}$/.test(env.CONFIG_ENCRYPTION_KEY || '')) throw new Error('Set CONFIG_ENCRYPTION_KEY to 64 random hexadecimal characters.');

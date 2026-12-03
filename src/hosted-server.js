@@ -10,6 +10,7 @@ import { createProvider } from './providers/index.js';
 import { ProfileStore, validateProfile, publicProfile } from './profiles.js';
 import { hashPassword, verifyPassword, validatePassword } from './passwords.js';
 import { RateLimit, clientAddress } from './limits.js';
+import { createRuntime } from './runtime.js';
 
 const assets = new Map([
   ['/', ['configure.html', 'text/html; charset=utf-8']],
@@ -53,25 +54,34 @@ function expectedRevision(body) {
 export function createHostedServer(config, options = {}) {
   const { logger = console, addonFactory = createAddon } = options;
   const store = options.store || new ProfileStore(config);
+  const runtime = options.runtime || createRuntime(config);
+  const sharedOptions = { cacheBudget: runtime.cacheBudget, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState };
   const verifyProfile = options.verifyProfile || (async settings => {
     await new Elysium(settings.elysiumKey).get('me');
-    await createProvider(settings).checkAccount();
+    await createProvider(settings, sharedOptions).checkAccount();
     await verifyMetadataManifest(settings.aiometadataUrl);
   });
-  const cache = new Cache(30 * 60 * 1000, config.profileCacheMaxEntries ?? 100, options.now || Date.now);
+  const cache = new Cache(30 * 60 * 1000, config.profileCacheMaxEntries ?? 100, options.now || Date.now, {
+    onEvict: addon => addon.dispose?.(),
+  });
   const cacheKey = profile => `${profile.uuid}:${profile.revision}`;
-  const createLimit = new RateLimit(10, 10 * 60 * 1000);
-  const manageLimit = new RateLimit(60, 10 * 60 * 1000);
-  const loginLimit = new RateLimit(30, 15 * 60 * 1000);
-  const identityLimit = new RateLimit(5, 15 * 60 * 1000);
-  const requestLimit = new RateLimit(240, 60 * 1000);
+  const limitOptions = { now: options.now || Date.now };
+  const profileLimitOptions = { ...limitOptions, maxKeys: Math.max(10000, config.maxProfiles ?? 10000) };
+  const createLimit = new RateLimit(10, 10 * 60 * 1000, limitOptions);
+  const manageLimit = new RateLimit(60, 10 * 60 * 1000, limitOptions);
+  const profileManageLimit = new RateLimit(60, 10 * 60 * 1000, profileLimitOptions);
+  const loginLimit = new RateLimit(30, 15 * 60 * 1000, limitOptions);
+  const identityLimit = new RateLimit(5, 15 * 60 * 1000, limitOptions);
+  const passwordLimit = new RateLimit(5, 15 * 60 * 1000, profileLimitOptions);
+  const ipRequestLimit = new RateLimit(config.ipRequestsPerMinute ?? 120000, 60 * 1000, limitOptions);
+  const profileRequestLimit = new RateLimit(config.profileRequestsPerMinute ?? 240, 60 * 1000, profileLimitOptions);
   const loadedAssets = new Map([...assets].map(([route, [file, type]]) => [route, { type, body: readFileSync(new URL(`../public/${file}`, import.meta.url)) }]));
   let verifying = 0;
-  async function check(settings) {
+  const check = (settings, req, res, scope) => runtime.run(req, res, 'verify', async () => {
     if (verifying >= 20) throw new AddonError('SERVER_BUSY', 'The server is busy checking accounts. Try again shortly.', 503);
     verifying++;
     try { await verifyProfile(settings); } finally { verifying--; }
-  }
+  }, scope);
   function links(profile) {
     const manifestUrl = `${config.publicBaseUrl}/${profile.installToken}/manifest.json`;
     return { uuid: profile.uuid, revision: profile.revision, legacy: !profile.passwordHash,
@@ -109,13 +119,13 @@ export function createHostedServer(config, options = {}) {
     identityLimit.take(key);
     return key;
   }
-  async function currentPassword(req, body, profile, address) {
-    const key = passwordAttempt(address, profile.uuid);
+  async function currentPassword(req, body, profile) {
+    passwordLimit.take(profile.uuid);
     if (!await verifyPassword(body.currentPassword, profile.passwordHash)) throw unauthorized();
     // A concurrent password change or logout must invalidate this pending action.
     const fresh = authenticate(req, body);
     if (fresh.authVersion !== profile.authVersion) throw unauthorized();
-    identityLimit.reset(key);
+    passwordLimit.reset(profile.uuid);
     return fresh;
   }
   function stillCurrent(profile, installToken) {
@@ -133,6 +143,13 @@ export function createHostedServer(config, options = {}) {
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(req.method === 'HEAD' ? undefined : JSON.stringify(data));
     };
+    let managementAddress, managementAdmitted = false;
+    const admitManagement = profile => {
+      if (managementAdmitted) return;
+      managementAdmitted = true;
+      if (profile) profileManageLimit.take(profile.uuid);
+      else manageLimit.take(managementAddress);
+    };
     try {
       const url = new URL(req.url, 'http://localhost');
       const isApi = url.pathname.startsWith('/api/');
@@ -148,7 +165,19 @@ export function createHostedServer(config, options = {}) {
         // Cookies are scoped to this site. Exact Origin + JSON prevent cross-site writes.
         if (req.headers.origin !== config.publicBaseUrl) throw new AddonError('ORIGIN_DENIED', 'Open the configuration page at the configured public address.', 403);
         const address = clientAddress(req, config.trustedProxyHops);
-        manageLimit.take(address);
+        ipRequestLimit.take(address);
+        managementAddress = address;
+        // Creation and login remain IP-limited; authenticated management is
+        // charged once to the stored UUID before accepting the body. Legacy
+        // body-carried management tokens retain the unauthenticated IP guard.
+        const sessionRoute = (req.method === 'POST' && ['/api/session', '/api/logout', '/api/profiles/rotate', '/api/profiles/password'].includes(url.pathname)) ||
+          (url.pathname === '/api/profiles' && ['PATCH', 'DELETE'].includes(req.method));
+        let sessionProfile;
+        if (sessionRoute) {
+          try { sessionProfile = store.getBySession(cookieToken(req)); }
+          catch (error) { if (error.code !== 'AUTH_REQUIRED') throw error; }
+        }
+        admitManagement(sessionProfile);
         if (url.pathname === '/api/profiles' && req.method === 'POST') createLimit.take(address);
         const body = await readBody(req);
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AddonError('INVALID_CONFIG', 'Enter configuration details.', 400);
@@ -156,7 +185,7 @@ export function createHostedServer(config, options = {}) {
           const settings = validateProfile(body), remember = rememberChoice(body);
           validatePassword(body.password);
           const passwordHash = await hashPassword(body.password);
-          await check(settings);
+          await check(settings, req, res);
           const profile = store.create(settings, passwordHash);
           return send(201, signIn(req, res, profile, remember));
         }
@@ -173,48 +202,63 @@ export function createHostedServer(config, options = {}) {
           return send(200, signIn(req, res, fresh, remember));
         }
         if (url.pathname === '/api/session' && req.method === 'POST') {
-          return send(200, links(authenticate(req, body, true)));
+          const profile = authenticate(req, body, true);
+          admitManagement(profile);
+          return send(200, links(profile));
         }
         if (url.pathname === '/api/logout' && req.method === 'POST') {
+          let profile;
+          try { profile = store.getBySession(cookieToken(req)); }
+          catch (error) { if (error.code !== 'AUTH_REQUIRED') throw error; }
+          admitManagement(profile);
           store.revokeSession(cookieToken(req));
           setCookie(res, null);
           return send(200, { signedOut: true });
         }
         if (url.pathname === '/api/profiles/read' && req.method === 'POST') {
           // Legacy links work only to inspect a profile and claim it with a password.
-          return send(200, links(store.getByManagement(body.managementToken)));
+          const profile = store.getByManagement(body.managementToken);
+          profileManageLimit.take(profile.uuid);
+          return send(200, links(profile));
         }
         if (url.pathname === '/api/profiles/claim' && req.method === 'POST') {
           const remember = rememberChoice(body);
           validatePassword(body.password);
           const previous = store.getByManagement(body.managementToken);
-          passwordAttempt(address, previous.uuid);
+          profileManageLimit.take(previous.uuid);
+          passwordLimit.take(previous.uuid);
           const passwordHash = await hashPassword(body.password);
           const profile = store.claim(body.managementToken, previous.revision, passwordHash);
           cache.delete(cacheKey(previous));
           return send(200, signIn(req, res, profile, remember));
         }
         if (url.pathname === '/api/profiles' && req.method === 'PATCH') {
-          const previous = authenticate(req, body), revision = expectedRevision(body);
+          const previous = authenticate(req, body);
+          admitManagement(previous);
+          const revision = expectedRevision(body);
           if (previous.revision !== revision) throw changed();
           const settings = validateProfile(body, previous.settings);
-          await check(settings);
+          await check(settings, req, res, previous.uuid);
           authenticate(req, body);
           const profile = store.update(previous.uuid, revision, settings);
           cache.delete(cacheKey(previous));
           return send(200, links(profile));
         }
         if (url.pathname === '/api/profiles/rotate' && req.method === 'POST') {
-          const previous = authenticate(req, body), revision = expectedRevision(body);
-          await currentPassword(req, body, previous, address);
+          const previous = authenticate(req, body);
+          admitManagement(previous);
+          const revision = expectedRevision(body);
+          await currentPassword(req, body, previous);
           const profile = store.rotate(previous.uuid, revision);
           cache.delete(cacheKey(previous));
           return send(200, links(profile));
         }
         if (url.pathname === '/api/profiles/password' && req.method === 'POST') {
-          const previous = authenticate(req, body), remember = rememberChoice(body);
+          const previous = authenticate(req, body);
+          admitManagement(previous);
+          const remember = rememberChoice(body);
           validatePassword(body.newPassword);
-          await currentPassword(req, body, previous, address);
+          await currentPassword(req, body, previous);
           const passwordHash = await hashPassword(body.newPassword);
           authenticate(req, body);
           const profile = store.changePassword(previous.uuid, previous.authVersion, passwordHash);
@@ -222,13 +266,16 @@ export function createHostedServer(config, options = {}) {
           return send(200, signIn(req, res, profile, remember));
         }
         if (url.pathname === '/api/profiles' && req.method === 'DELETE') {
-          const previous = authenticate(req, body), revision = expectedRevision(body);
-          await currentPassword(req, body, previous, address);
+          const previous = authenticate(req, body);
+          admitManagement(previous);
+          const revision = expectedRevision(body);
+          await currentPassword(req, body, previous);
           store.remove(previous.uuid, revision);
           cache.delete(cacheKey(previous));
           setCookie(res, null);
           return send(200, { deleted: true });
         }
+        admitManagement();
         return send(404, { error: { message: 'Not found.' } });
       }
       if (!['GET', 'HEAD'].includes(req.method)) { res.setHeader('Allow', 'GET, HEAD, OPTIONS'); return send(405, { error: 'Method not allowed' }); }
@@ -249,15 +296,16 @@ export function createHostedServer(config, options = {}) {
       const streamRoute = parts.length === 3 && parts[0] === 'stream' && parts[2].endsWith('.json');
       const playRoute = parts.length === 3 && parts[0] === 'play' && /^[1-9]\d{0,14}$/.test(parts[2]);
       if (!manifestRoute && !configureRoute && !streamRoute && !playRoute) return send(404, { error: 'Not found' });
-      requestLimit.take(clientAddress(req, config.trustedProxyHops));
+      ipRequestLimit.take(clientAddress(req, config.trustedProxyHops));
       const profile = store.getByInstall(installToken);
+      profileRequestLimit.take(profile.uuid);
       if (configureRoute) {
         res.writeHead(302, { Location: `${config.publicBaseUrl}/configure#profile=${profile.uuid}${profile.passwordHash ? '' : '&legacy=1'}` });
         return res.end();
       }
       let addon = cache.get(cacheKey(profile));
       if (!addon) {
-        addon = addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl, addonToken: installToken });
+        addon = addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl, addonToken: installToken }, sharedOptions);
       }
       // Keep active instances at least as long as their longest cache duration.
       // The configured profile-count bound still permits earlier eviction.
@@ -265,17 +313,28 @@ export function createHostedServer(config, options = {}) {
       cache.set(cacheKey(profile), addon, idleTtl);
       if (manifestRoute) return send(200, { ...addon.manifest, behaviorHints: { ...addon.manifest.behaviorHints, configurable: true, configurationRequired: false } });
       if (streamRoute) {
-        const result = req.method === 'HEAD' ? {} : await addon.streams(parts[1], parts[2].slice(0, -5));
+        const result = req.method === 'HEAD' ? {} : await runtime.run(req, res, 'search', () => {
+          stillCurrent(profile, installToken);
+          return addon.streams(parts[1], parts[2].slice(0, -5));
+        }, profile.uuid);
         stillCurrent(profile, installToken);
         return send(200, result);
       }
       if (parts[1] !== profile.settings.debridProvider) throw new AddonError('PROVIDER_CHANGED', 'Refresh the stream list for the configured provider.', 404);
       if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
-      const location = await addon.play(parts[2], parts[1]);
+      const location = await runtime.run(req, res, 'play', () => {
+        stillCurrent(profile, installToken);
+        return addon.play(parts[2], parts[1]);
+      }, profile.uuid);
       stillCurrent(profile, installToken);
       res.writeHead(302, { Location: location });
       return res.end();
     } catch (error) {
+      // Rejected authentication never consumes the named victim's allowance.
+      if (managementAddress !== undefined && !managementAdmitted) {
+        try { admitManagement(); } catch (limited) { error = limited; }
+      }
+      if (res.destroyed || res.writableEnded) return;
       if (error instanceof URIError) return send(400, { error: { code: 'INVALID_URL', message: 'Malformed URL.' } });
       const safe = publicError(error);
       if (safe.status >= 500) logger.error(`[addon] ${safe.code}`);
@@ -283,6 +342,7 @@ export function createHostedServer(config, options = {}) {
       return send(safe.status, { streams: [], error: { code: safe.code, message: safe.message }, cacheMaxAge: 0 });
     }
   });
+  server.on('close', () => cache.clear());
   if (!options.store) server.on('close', () => store.close());
   return server;
 }

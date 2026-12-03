@@ -18,16 +18,16 @@ export const manifest = {
 const values = value => Array.isArray(value) ? value.join(', ') : typeof value === 'string' ? value : '';
 const qualityRank = release => Number(`${release.quality} ${release.file_name}`.match(/(2160|1080|720|480)p/i)?.[1] || 0);
 
-export function createAddon(config, { fetchImpl, elysium, debrid, metadata, metadataRequest, now = Date.now } = {}) {
+export function createAddon(config, { fetchImpl, elysium, debrid, metadata, metadataRequest, cacheBudget, jobRegistry, state, now = Date.now } = {}) {
   const provider = providerInfo(config.debridProvider);
   elysium ||= new Elysium(config.elysiumKey, { fetchImpl, language: config.language });
-  debrid ||= createProvider(config, { fetchImpl });
+  debrid ||= createProvider(config, { fetchImpl, jobRegistry, state });
   const ttl = normalizeCacheTtl(config.cacheTtl);
-  const metaCache = new Cache(ttl.metadata * 1000, 300, now);
-  const releaseCache = new Cache(ttl.releases * 1000, 300, now);
-  const playbackCache = new Cache(ttl.playback * 1000, 100, now);
-  const hosterCache = new Cache(ttl.hoster * 1000, 100, now);
-  metadata ||= createMetadataResolver(config, { fetchImpl, metadataRequest, now });
+  const metaCache = new Cache(ttl.metadata * 1000, 300, now, { budget: cacheBudget });
+  const releaseCache = new Cache(ttl.releases * 1000, 300, now, { budget: cacheBudget });
+  const playbackCache = new Cache(ttl.playback * 1000, 100, now, { budget: cacheBudget });
+  const hosterCache = new Cache(ttl.hoster * 1000, 100, now, { budget: cacheBudget });
+  metadata ||= createMetadataResolver(config, { fetchImpl, metadataRequest, now, cacheBudget });
   const idPrefixes = config.aiometadataUrl ? ['tt', 'tmdb:', 'tvdb:'] : ['tt'];
 
   async function streams(type, id) {
@@ -89,5 +89,9 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, meta
       return target.href;
     });
   }
-  return { manifest: { ...manifest, idPrefixes, resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes }], name: `Elysium HTTP · ${provider.name}` }, streams, play };
+  function dispose() {
+    for (const cache of [metaCache, releaseCache, playbackCache, hosterCache]) { cache.ttlMs = 0; cache.clear(); }
+    metadata.dispose?.();
+  }
+  return { manifest: { ...manifest, idPrefixes, resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes }], name: `Elysium HTTP · ${provider.name}` }, streams, play, dispose };
 }

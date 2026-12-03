@@ -5,69 +5,139 @@ import { Cache } from '../cache.js';
 import { AddonError } from '../errors.js';
 import { httpUrl } from '../http.js';
 import { isVideo } from '../matching.js';
+import { abortableWait, currentContext, currentSignal, runWithContext } from '../work.js';
 
 const BASE = 'https://api.1fichier.com/v1/';
 const busy = () => new AddonError('ONEFICHIER_BUSY', '1Fichier is busy handling other requests. Try again shortly.', 503);
-const limited = state => Object.assign(new AddonError('ONEFICHIER_RATE_LIMITED', '1Fichier has temporarily limited API requests. Wait before trying again.', 503), {
-  retryAfter: Math.max(1, Math.ceil((state.cooldownUntil - state.now()) / 1000)),
+const limited = (state, accountKey) => Object.assign(new AddonError('ONEFICHIER_RATE_LIMITED', '1Fichier has temporarily limited API requests. Wait before trying again.', 503), {
+  retryAfter: Math.max(1, Math.ceil((Math.max(state.cooldownUntil, state.schedules.get(accountKey)?.cooldownUntil || 0) - state.now()) / 1000)),
 });
 
-// One shared queue protects the server IP, not just an individual account.
-// This also provides deterministic clocks/waits for isolated provider tests.
+// Normal pacing is per hashed account. Shared-IP limits are applied only after
+// an IP-scoped or ambiguous upstream limit; the interval is local policy.
 export class OneFichierState {
-  constructor({ now = Date.now, wait = sleep, intervalMs = 2500, maxQueued = 4, maxWaitMs = 15000, maxAccounts = 300 } = {}) {
-    Object.assign(this, { now, wait, intervalMs, maxQueued, maxWaitMs });
+  constructor({ now = Date.now, wait = sleep, intervalMs = 2500, maxConcurrent = 8, maxQueued = 64, maxQueuedPerAccount = 4, maxWaitMs = 15000, maxAccounts = 10000 } = {}) {
+    for (const [name, value] of Object.entries({ intervalMs, maxConcurrent, maxQueued, maxQueuedPerAccount, maxWaitMs, maxAccounts })) {
+      if (!Number.isSafeInteger(value) || value < (name === 'intervalMs' ? 0 : 1)) throw new TypeError(`Invalid 1Fichier scheduling option: ${name}`);
+    }
+    Object.assign(this, { now, wait, intervalMs, maxConcurrent, maxQueued, maxQueuedPerAccount, maxWaitMs, maxAccounts });
     this.accounts = new Cache(10 * 60 * 1000, maxAccounts, now);
+    this.schedules = new Map();
+    this.nextPruneAt = 0;
     this.queue = [];
-    this.running = false;
-    this.nextAt = 0;
+    this.active = 0;
+    this.draining = false;
     this.cooldownUntil = 0;
   }
-  cooldown(retryAfter, flood = false) {
+  cooldown(retryAfter, flood = false, accountKey) {
     const floor = flood ? 10 * 60 * 1000 : 30 * 1000;
     const seconds = Number(retryAfter);
     const parsed = retryAfter && !Number.isFinite(seconds) ? Date.parse(retryAfter) - this.now() : seconds * 1000;
     const duration = Math.max(floor, Math.min(Number.isFinite(parsed) ? parsed : 0, 60 * 60 * 1000));
-    this.cooldownUntil = Math.max(this.cooldownUntil, this.now() + duration);
+    const target = accountKey === undefined ? this : this.schedules.get(accountKey);
+    // Unknown account scope is handled conservatively as a shared limit.
+    const state = target || this;
+    state.cooldownUntil = Math.max(state.cooldownUntil, this.now() + duration);
+    this.drain();
   }
-  run(operation) {
-    if (this.cooldownUntil > this.now()) return Promise.reject(limited(this));
+  prune() {
+    const now = this.now();
+    if (now < this.nextPruneAt) return;
+    this.nextPruneAt = Infinity;
+    for (const [key, account] of this.schedules) {
+      if (account.running || account.queued) continue;
+      const idleAt = Math.max(account.nextAt, account.cooldownUntil);
+      if (idleAt <= now) this.schedules.delete(key);
+      else this.nextPruneAt = Math.min(this.nextPruneAt, idleAt);
+    }
+  }
+  noteIdle(account) {
+    if (!account.running && !account.queued) this.nextPruneAt = Math.min(this.nextPruneAt, Math.max(account.nextAt, account.cooldownUntil));
+  }
+  run(accountKey, operation, { signal = currentSignal() } = {}) {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.cooldownUntil > this.now()) return Promise.reject(limited(this, accountKey));
     if (this.queue.length >= this.maxQueued) return Promise.reject(busy());
+    let account = this.schedules.get(accountKey);
+    if (!account) {
+      // Filling the bounded map is O(1) per account. At capacity, a failed
+      // admission need not scan again until an account can become evictable.
+      if (this.schedules.size >= this.maxAccounts) this.prune();
+      if (this.schedules.size >= this.maxAccounts) return Promise.reject(busy());
+      account = { running: false, queued: 0, nextAt: 0, cooldownUntil: 0 };
+      this.schedules.set(accountKey, account);
+    }
+    if (account.cooldownUntil > this.now()) return Promise.reject(limited(this, accountKey));
+    if (account.queued >= this.maxQueuedPerAccount) return Promise.reject(busy());
+    const context = currentContext();
     return new Promise((resolve, reject) => {
-      const task = { operation, resolve, reject, deadline: this.now() + this.maxWaitMs, cancelled: false, started: false };
-      task.timer = setTimeout(() => {
-        if (task.started) return;
-        task.cancelled = true;
-        this.queue = this.queue.filter(item => item !== task);
-        reject(busy());
-      }, this.maxWaitMs);
+      const task = { accountKey, account, operation, context, signal, resolve, reject, deadline: this.now() + this.maxWaitMs, started: false, settled: false, waiting: false, waitController: new AbortController() };
+      task.onAbort = () => { this.remove(task, signal.reason); this.drain(); };
+      task.timer = setTimeout(() => { this.remove(task, busy()); this.drain(); }, this.maxWaitMs);
+      signal?.addEventListener('abort', task.onAbort, { once: true });
+      account.queued++;
       this.queue.push(task);
-      void this.drain();
+      this.drain();
     });
   }
-  async drain() {
-    if (this.running) return;
-    this.running = true;
+  remove(task, error) {
+    if (task.started || task.settled) return;
+    task.settled = true;
+    this.queue = this.queue.filter(item => item !== task);
+    task.account.queued--;
+    this.noteIdle(task.account);
+    clearTimeout(task.timer);
+    task.signal?.removeEventListener('abort', task.onAbort);
+    task.waitController.abort(error);
+    task.reject(error);
+  }
+  drain() {
+    if (this.draining) return;
+    this.draining = true;
     try {
-      while (this.queue.length) {
-        const task = this.queue.shift();
-        if (task.cancelled) continue;
-        try {
-          if (this.cooldownUntil > this.now()) throw limited(this);
-          const delay = Math.max(0, this.nextAt - this.now());
-          if (this.now() + delay >= task.deadline) throw busy();
-          if (delay) await this.wait(delay);
-          if (task.cancelled) continue;
-          if (this.cooldownUntil > this.now()) throw limited(this);
-          if (this.now() >= task.deadline) throw busy();
-          task.started = true;
-          clearTimeout(task.timer);
-          this.nextAt = this.now() + this.intervalMs;
-          task.resolve(await task.operation());
-        } catch (error) { task.reject(error); }
-        finally { clearTimeout(task.timer); }
+      const seen = new Set();
+      for (const task of [...this.queue]) {
+        const account = task.account;
+        if (task.signal?.aborted) { this.remove(task, task.signal.reason); continue; }
+        if (this.cooldownUntil > this.now() || account.cooldownUntil > this.now()) { this.remove(task, limited(this, task.accountKey)); continue; }
+        if (this.now() >= task.deadline) { this.remove(task, busy()); continue; }
+        if (seen.has(task.accountKey)) continue;
+        seen.add(task.accountKey);
+        if (account.running || task.waiting) continue;
+        const delay = Math.max(0, account.nextAt - this.now());
+        if (this.now() + delay >= task.deadline) { this.remove(task, busy()); seen.delete(task.accountKey); continue; }
+        if (delay) {
+          task.waiting = true;
+          const signal = task.signal ? AbortSignal.any([task.signal, task.waitController.signal]) : task.waitController.signal;
+          void abortableWait(delay, this.wait, signal).then(() => {
+            task.waiting = false;
+            this.drain();
+          }, error => { this.remove(task, error); this.drain(); });
+          continue;
+        }
+        if (this.active >= this.maxConcurrent) continue;
+        this.queue = this.queue.filter(item => item !== task);
+        account.queued--;
+        task.started = true;
+        clearTimeout(task.timer);
+        task.signal?.removeEventListener('abort', task.onAbort);
+        account.running = true;
+        account.nextAt = this.now() + this.intervalMs;
+        this.active++;
+        // The task may have been queued by a different request than the one
+        // releasing a slot. Preserve its own cancellation/deadline context.
+        void Promise.resolve().then(() => {
+          task.signal?.throwIfAborted();
+          return runWithContext({ ...task.context, signal: task.signal }, task.operation);
+        }).finally(() => {
+            task.settled = true;
+            account.running = false;
+            this.noteIdle(account);
+            this.active--;
+            this.drain();
+          }).then(task.resolve, task.reject);
       }
-    } finally { this.running = false; }
+    } finally { this.draining = false; }
   }
 }
 const sharedState = new OneFichierState();
@@ -87,7 +157,7 @@ export class OneFichier extends ProviderClient {
     this.accountKey = createHash('sha256').update(apiKey).digest('hex');
   }
   async call(path, body = {}) {
-    return this.state.run(async () => {
+    return this.state.run(this.accountKey, async () => {
       const response = await this.request(new URL(path, BASE), {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${this.apiKey}` },
@@ -97,10 +167,12 @@ export class OneFichier extends ProviderClient {
       try { data = await response.json(); } catch { data = null; }
       // Classify known errors without reflecting raw messages, URLs or keys.
       const message = typeof data?.message === 'string' ? data.message : '';
-      const flood = /flood detected|(?:IP|User) Locked\s*#\d+/i.test(message);
+      const userLocked = /\bUser Locked\b/i.test(message);
+      const ipLocked = /\bIP Locked\b/i.test(message);
+      const flood = /flood detected/i.test(message) || userLocked || ipLocked;
       if (response.status === 429 || flood) {
-        this.state.cooldown(response.headers.get('retry-after'), flood);
-        throw limited(this.state);
+        this.state.cooldown(response.headers.get('retry-after'), flood, userLocked && !ipLocked ? this.accountKey : undefined);
+        throw limited(this.state, this.accountKey);
       }
       if (response.status === 401 || /(?:Not authenticated|No such user)\s*#\d+/i.test(message)) {
         this.state.accounts.delete(this.accountKey);

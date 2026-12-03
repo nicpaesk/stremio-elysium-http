@@ -5,6 +5,7 @@ import { createAddon } from './addon.js';
 import { loadConfig } from './config.js';
 import { publicError } from './errors.js';
 import { createHostedServer } from './hosted-server.js';
+import { createRuntime } from './runtime.js';
 
 function tokenMatches(actual, expected) {
   const a = Buffer.from(actual || '');
@@ -16,7 +17,8 @@ export function createServer(config, options = {}) {
   return config.mode === 'multi' ? createHostedServer(config, options) : createSingleServer(config, options);
 }
 
-function createSingleServer(config, { addon = createAddon(config), logger = console } = {}) {
+function createSingleServer(config, { addon, logger = console, runtime = createRuntime(config) } = {}) {
+  addon ||= createAddon(config, { cacheBudget: runtime.cacheBudget, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState });
   return http.createServer({ requestTimeout: 60000, headersTimeout: 10000, maxHeaderSize: 16384 }, async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -25,6 +27,7 @@ function createSingleServer(config, { addon = createAddon(config), logger = cons
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     const send = (status, data) => {
+      if (res.destroyed || res.writableEnded) return;
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(req.method === 'HEAD' ? undefined : JSON.stringify(data));
     };
@@ -40,7 +43,7 @@ function createSingleServer(config, { addon = createAddon(config), logger = cons
       if (parts.length === 1 && parts[0] === 'manifest.json') return send(200, addon.manifest);
       if (parts.length === 3 && parts[0] === 'stream' && parts[2].endsWith('.json')) {
         if (req.method === 'HEAD') return send(200, {});
-        return send(200, await addon.streams(parts[1], parts[2].slice(0, -5)));
+        return send(200, await runtime.run(req, res, 'search', () => addon.streams(parts[1], parts[2].slice(0, -5)), 'single'));
       }
       const legacyPlay = parts.length === 2 && parts[0] === 'play';
       const namedPlay = parts.length === 3 && parts[0] === 'play';
@@ -50,12 +53,14 @@ function createSingleServer(config, { addon = createAddon(config), logger = cons
         if (providerId !== (config.debridProvider || 'alldebrid')) return send(404, { error: 'Provider changed; refresh the stream list.' });
         // A preflight HEAD must not consume an Elysium download or provider unlock.
         if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
-        const target = await addon.play(releaseId, providerId);
+        const target = await runtime.run(req, res, 'play', () => addon.play(releaseId, providerId), 'single');
+        if (res.destroyed) return;
         res.writeHead(302, { Location: target });
         return res.end();
       }
       return send(404, { error: 'Not found' });
     } catch (error) {
+      if (res.destroyed || res.writableEnded) return;
       if (error instanceof URIError) return send(400, { error: 'Malformed URL' });
       const safe = publicError(error);
       logger.error(`[addon] ${safe.code}`); // No request URLs, upstream messages, API keys, or signed links.

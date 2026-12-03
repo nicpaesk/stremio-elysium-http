@@ -54,11 +54,11 @@ export async function verifyMetadataManifest(value, { metadataRequest = requestM
   if (url) return validManifest(await metadataRequest(url));
 }
 
-export function createMetadataResolver(config, { fetchImpl, metadataRequest = requestMetadataJson, now = Date.now } = {}) {
+export function createMetadataResolver(config, { fetchImpl, metadataRequest = requestMetadataJson, now = Date.now, cacheBudget } = {}) {
   const url = normalizeAiometadataUrl(config.aiometadataUrl);
   const request = createRequester(fetchImpl);
-  const manifestCache = new Cache(normalizeCacheTtl(config.cacheTtl).metadata * 1000, 1, now);
-  return async (type, id) => {
+  const manifestCache = new Cache(normalizeCacheTtl(config.cacheTtl).metadata * 1000, 1, now, { budget: cacheBudget });
+  const resolve = async (type, id) => {
     if (!url) {
       if (!id.startsWith('tt')) throw new AddonError('METADATA_SOURCE_REQUIRED', 'Configure an AIOMetadata manifest URL to look up TMDB or TVDB identifiers.', 400);
       const data = await readJson(await request(`https://v3-cinemeta.strem.io/meta/${type}/${encodeURIComponent(id)}.json`), 'CINEMETA');
@@ -72,6 +72,8 @@ export function createMetadataResolver(config, { fetchImpl, metadataRequest = re
     const data = await metadataRequest(endpoint.href);
     return validateMetadata(data?.meta, type, id);
   };
+  resolve.dispose = () => { manifestCache.ttlMs = 0; manifestCache.clear(); };
+  return resolve;
 }
 
 // Different episode orders cannot safely be inferred from a title-level ID mapping.

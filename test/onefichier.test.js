@@ -2,12 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { OneFichier, OneFichierState } from '../src/providers/onefichier.js';
+import { currentSignal, runWithContext } from '../src/work.js';
 
 const SECRET = 'onefichier-test-secret+/=';
 const SOURCE = 'https://1fichier.com/?example-file';
 const MEDIA = 'https://a-1.1fichier.com/download-token';
 const nowValue = Date.UTC(2026, 11, 3, 10, 0, 0);
 const ok = data => Response.json({ status: 'OK', ...data });
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+};
 function fixture(options = {}) {
   let time = nowValue;
   const waits = [], calls = [];
@@ -132,29 +138,38 @@ test('1Fichier account cache cannot extend subscription validity and is bounded 
   await assert.rejects(provider.checkAccount(), { code: 'ONEFICHIER_PREMIUM_REQUIRED' });
   assert.equal(calls, 2);
   const future = async () => ok({ subscription_end: '2030-01-01 00:00:00' });
-  for (const key of ['first', 'second', 'third']) await new OneFichier(key, { state, fetchImpl: future }).checkAccount();
+  for (const key of ['first', 'second', 'third']) {
+    advance(2500);
+    await new OneFichier(key, { state, fetchImpl: future }).checkAccount();
+  }
   assert.equal(state.accounts.entries.size, 2);
 });
 
-test('default 1Fichier state is shared and injected state serializes different credentials', async () => {
+test('default 1Fichier state is shared while different accounts can run concurrently', async () => {
   assert.equal(new OneFichier('a').state, new OneFichier('b').state);
   const { state, time } = fixture();
-  const starts = [];
+  const starts = new Map();
   let active = 0, maxActive = 0;
-  const fetchImpl = async url => {
-    active++; maxActive = Math.max(maxActive, active); starts.push(time());
+  const fetchImpl = async (url, opts) => {
+    const key = opts.headers.Authorization;
+    if (!starts.has(key)) starts.set(key, []);
+    active++; maxActive = Math.max(maxActive, active); starts.get(key).push(time());
     await Promise.resolve();
     active--;
     return url.pathname.endsWith('/file/info.cgi') ? ok({ filename: 'Movie.mkv' }) : ok({ url: MEDIA });
   };
   await Promise.all(['first', 'second'].map(key => new OneFichier(key, { state, fetchImpl }).resolve(SOURCE)));
-  assert.equal(maxActive, 1);
-  assert.equal(starts.length, 4);
-  for (let i = 1; i < starts.length; i++) assert.ok(starts[i] - starts[i - 1] >= 2500);
+  assert.equal(maxActive, 2);
+  assert.equal(starts.size, 2);
+  for (const accountStarts of starts.values()) {
+    assert.equal(accountStarts.length, 2);
+    assert.ok(accountStarts[1] - accountStarts[0] >= 2500);
+  }
+  assert.ok([...state.schedules.keys()].every(key => /^[a-f0-9]{64}$/.test(key)));
 });
 
 test('1Fichier flood cooldown is shared across keys and stops queued requests without retrying', async () => {
-  const { state, advance } = fixture();
+  const { state, advance } = fixture({ maxConcurrent: 1 });
   let release, calls = 0;
   const pending = new Promise(resolve => { release = resolve; });
   const first = new OneFichier('first', { state, fetchImpl: async () => { calls++; await pending; return Response.json({ status: 'KO', message: 'Flood detected: IP Locked #38' }, { status: 403 }); } });
@@ -181,13 +196,185 @@ test('1Fichier rate limits honor Retry-After with a bounded minimum cooldown', a
   }
 });
 
+test('1Fichier distinguishes explicit user locks from IP and ambiguous flood locks', async () => {
+  for (const [message, shared] of [
+    ['Flood detected: User Locked #38', false],
+    ['User Locked #38; IP Locked #39', true],
+    ['Flood detected: IP Locked #38', true],
+    ['Flood detected', true],
+  ]) {
+    const { state, time } = fixture();
+    const locked = new OneFichier('locked-account', { state, fetchImpl: async () => Response.json({ status: 'KO', message }, { status: 429 }) });
+    await assert.rejects(locked.call('user/info.cgi'), { code: 'ONEFICHIER_RATE_LIMITED', retryAfter: 600 });
+    await assert.rejects(locked.call('user/info.cgi'), { code: 'ONEFICHIER_RATE_LIMITED' });
+    assert.equal(state.cooldownUntil > time(), shared);
+    let otherCalls = 0;
+    const other = new OneFichier('other-account', { state, fetchImpl: async () => { otherCalls++; return ok({}); } });
+    if (shared) await assert.rejects(other.call('user/info.cgi'), { code: 'ONEFICHIER_RATE_LIMITED' });
+    else await other.call('user/info.cgi');
+    assert.equal(otherCalls, shared ? 0 : 1);
+  }
+});
+
+test('1Fichier serializes a shared account across instances while preserving global concurrency limits', async () => {
+  const { state } = fixture({ intervalMs: 0, maxConcurrent: 2 });
+  const gates = [deferred(), deferred(), deferred()];
+  const starts = [deferred(), deferred(), deferred()];
+  let active = 0, peak = 0;
+  const work = index => async () => {
+    active++; peak = Math.max(peak, active); starts[index].resolve();
+    await gates[index].promise;
+    active--;
+  };
+  const first = state.run('shared-account', work(0));
+  const same = state.run('shared-account', work(1));
+  const other = state.run('other-account', work(2));
+  await Promise.all([starts[0].promise, starts[2].promise]);
+  assert.equal(state.active, 2);
+  assert.equal(state.queue.length, 1);
+  gates[0].resolve();
+  await starts[1].promise;
+  assert.equal(peak, 2);
+  gates[1].resolve(); gates[2].resolve();
+  await Promise.all([first, same, other]);
+});
+
+test('1Fichier per-account pacing does not occupy another account concurrency slot', async () => {
+  let time = nowValue;
+  const paced = deferred(), release = deferred();
+  const state = new OneFichierState({ now: () => time, maxConcurrent: 1, wait: async delay => {
+    paced.resolve();
+    await release.promise;
+    time += delay;
+  } });
+  await state.run('paced-account', async () => {});
+  let pacedRan = false;
+  const next = state.run('paced-account', async () => { pacedRan = true; });
+  await paced.promise;
+  assert.equal(await state.run('another-account', async () => 'other finished'), 'other finished');
+  assert.equal(pacedRan, false);
+  release.resolve();
+  await next;
+  assert.equal(pacedRan, true);
+});
+
+test('1Fichier bounds both global and account queues without blocking another account admission', async () => {
+  const { state } = fixture({ intervalMs: 0, maxConcurrent: 1, maxQueued: 2, maxQueuedPerAccount: 1 });
+  const started = deferred(), release = deferred();
+  const active = state.run('first', async () => { started.resolve(); await release.promise; });
+  await started.promise;
+  const same = state.run('first', async () => {});
+  await assert.rejects(state.run('first', async () => {}), { code: 'ONEFICHIER_BUSY' });
+  const other = state.run('second', async () => {});
+  await assert.rejects(state.run('third', async () => {}), { code: 'ONEFICHIER_BUSY' });
+  assert.equal(state.queue.length, 2);
+  release.resolve();
+  await Promise.all([active, same, other]);
+  assert.equal(state.queue.length, 0);
+});
+
+test('1Fichier bounds scheduler accounts without evicting active pacing or account cooldowns', async () => {
+  const { state, advance } = fixture({ maxAccounts: 1 });
+  await state.run('first', async () => {});
+  await assert.rejects(state.run('second', async () => {}), { code: 'ONEFICHIER_BUSY' });
+  advance(2500);
+  await state.run('second', async () => {});
+  assert.equal(state.schedules.size, 1);
+  assert.equal(state.schedules.has('first'), false);
+  state.cooldown('120', false, 'second');
+  advance(2500);
+  await assert.rejects(state.run('third', async () => {}), { code: 'ONEFICHIER_BUSY' });
+  assert.equal(state.schedules.has('second'), true);
+  advance(120000);
+  await state.run('third', async () => {});
+  assert.equal(state.schedules.size, 1);
+});
+
+test('1Fichier warms its bounded account map without full scans or repeated blocked-admission scans', async () => {
+  const { state, advance } = fixture({ maxAccounts: 128 });
+  const entries = state.schedules[Symbol.iterator].bind(state.schedules);
+  let scanned = 0;
+  state.schedules[Symbol.iterator] = function* () {
+    for (const entry of entries()) { scanned++; yield entry; }
+  };
+  for (let index = 0; index < 128; index++) await state.run(`account-${index}`, async () => {});
+  assert.equal(scanned, 0, 'admission below capacity must not scan retained accounts');
+  for (let index = 0; index < 3; index++) await assert.rejects(state.run(`blocked-${index}`, async () => {}), { code: 'ONEFICHIER_BUSY' });
+  assert.equal(scanned, 128, 'blocked admissions reuse the next eligible eviction time');
+  advance(2500);
+  await state.run('replacement', async () => {});
+  assert.equal(scanned, 256);
+  assert.equal(state.schedules.size, 1);
+});
+
+test('1Fichier reclaims a cancelled account after a full scan found every account busy', async () => {
+  const { state } = fixture({ maxAccounts: 2, intervalMs: 0, maxConcurrent: 1 });
+  const started = deferred(), release = deferred(), controller = new AbortController();
+  const active = state.run('active', async () => { started.resolve(); await release.promise; });
+  await started.promise;
+  const pending = state.run('cancelled', async () => assert.fail('cancelled work ran'), { signal: controller.signal });
+  await assert.rejects(state.run('overflow', async () => {}), { code: 'ONEFICHIER_BUSY' });
+  const rejected = assert.rejects(pending, { code: 'REQUEST_CANCELLED' });
+  controller.abort(Object.assign(new Error('cancelled'), { code: 'REQUEST_CANCELLED' }));
+  await rejected;
+  const replacement = state.run('replacement', async () => 'reclaimed');
+  assert.equal(state.schedules.has('cancelled'), false);
+  assert.equal(state.schedules.size, 2);
+  release.resolve();
+  assert.equal(await replacement, 'reclaimed');
+  await active;
+});
+
+test('1Fichier removes cancelled queued work and inherits the queued request context', async () => {
+  const { state } = fixture({ intervalMs: 0, maxConcurrent: 1 });
+  const activeSignal = new AbortController(), queuedSignal = new AbortController();
+  const started = deferred(), release = deferred();
+  const active = runWithContext({ signal: activeSignal.signal }, () => state.run('active', async () => {
+    assert.equal(currentSignal(), activeSignal.signal);
+    started.resolve(); await release.promise;
+  }));
+  await started.promise;
+  let cancelledRan = false;
+  const cancelled = runWithContext({ signal: queuedSignal.signal }, () => state.run('cancelled', async () => { cancelledRan = true; }));
+  const reason = Object.assign(new Error('cancelled'), { code: 'REQUEST_CANCELLED' });
+  const rejected = assert.rejects(cancelled, { code: 'REQUEST_CANCELLED' });
+  queuedSignal.abort(reason);
+  await rejected;
+  assert.equal(state.queue.length, 0);
+  const nextSignal = new AbortController();
+  const next = runWithContext({ signal: nextSignal.signal }, () => state.run('next', async () => {
+    assert.equal(currentSignal(), nextSignal.signal, 'slot release must not replace the queued request context');
+  }));
+  release.resolve();
+  await Promise.all([active, next]);
+  assert.equal(cancelledRan, false);
+});
+
+test('1Fichier cancels pacing waits promptly and never starts cancelled operations', async () => {
+  const controller = new AbortController(), waiting = deferred(), release = deferred();
+  const state = new OneFichierState({ wait: async () => { waiting.resolve(); await release.promise; } });
+  await state.run('account', async () => {});
+  let ran = false;
+  const pending = runWithContext({ signal: controller.signal }, () => state.run('account', async () => { ran = true; }));
+  await waiting.promise;
+  const rejected = assert.rejects(pending, { code: 'REQUEST_CANCELLED' });
+  controller.abort(Object.assign(new Error('cancelled'), { code: 'REQUEST_CANCELLED' }));
+  await rejected;
+  assert.equal(state.queue.length, 0);
+  release.resolve();
+  await sleep(0);
+  assert.equal(ran, false);
+  await assert.rejects(state.run('account', async () => { ran = true; }, { signal: controller.signal }), { code: 'REQUEST_CANCELLED' });
+  assert.equal(ran, false);
+});
+
 test('1Fichier queue rejects excess work and never executes timed-out tasks', async () => {
   const { state } = fixture({ maxQueued: 1, maxWaitMs: 20 });
   let release, queuedRan = false;
-  const active = state.run(() => new Promise(resolve => { release = resolve; }));
-  const queued = state.run(async () => { queuedRan = true; });
+  const active = state.run('account', () => new Promise(resolve => { release = resolve; }));
+  const queued = state.run('account', async () => { queuedRan = true; });
   const timedOut = assert.rejects(queued, { code: 'ONEFICHIER_BUSY' });
-  await assert.rejects(state.run(async () => {}), { code: 'ONEFICHIER_BUSY' });
+  await assert.rejects(state.run('account', async () => {}), { code: 'ONEFICHIER_BUSY' });
   await sleep(30);
   await timedOut;
   release('done');

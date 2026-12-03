@@ -2,7 +2,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AddonError } from '../errors.js';
 import { createRequester, httpUrl } from '../http.js';
 import { isVideo } from '../matching.js';
-import { Cache } from '../cache.js';
+import { JobRegistry } from '../jobs.js';
+import { abortableWait, currentSignal } from '../work.js';
 
 export class ProviderClient {
   constructor(name, code, base, apiKey, { fetchImpl } = {}) {
@@ -64,15 +65,16 @@ export class JobProvider extends ProviderClient {
     this.wait = options.wait || sleep;
     this.now = options.now || Date.now;
     this.waitMs = options.waitMs ?? 25000;
-    this.jobs = new Cache(24 * 60 * 60 * 1000, 100, this.now);
+    this.jobRegistry = options.jobRegistry || new JobRegistry({ now: this.now });
   }
   async poll(check) {
     const deadline = this.now() + this.waitMs;
     for (;;) {
+      currentSignal()?.throwIfAborted();
       const result = await check();
       if (result) return result;
       if (this.now() + 5000 > deadline) throw this.error('PREPARING', `${this.name} is still preparing the file. Try the stream again shortly.`, 503);
-      await this.wait(5000);
+      await abortableWait(5000, this.wait);
     }
   }
 }
