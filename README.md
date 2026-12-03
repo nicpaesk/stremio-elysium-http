@@ -4,7 +4,7 @@ A self-hosted add-on for Stremio, Nuvio and AIOStreams. Each user connects their
 
 **Optional, experimental providers:** AllDebrid, Real-Debrid, Debrid-Link, Premiumize, and 1Fichier Premium. Enable one only to resolve ordinary share links; no extra provider account is needed for Elysium direct mode. This is an independent integration, not an official service.
 
-1Fichier download-server links already returned by Elysium stream directly; the selected provider handles ordinary share links. These direct URLs use the final playback cache duration, not the longer share-link duration.
+Elysium download URLs are reused by default. On later `/play` requests, cached URLs are checked with `HEAD` at most once per minute by default; fresh URLs are not probed. A `404` or `410` triggers one regeneration; other outcomes (including `403`, `429` or timeouts) retain the URL. No video is fetched or proxied. The add-on cannot detect player failures unless playback returns through `/play`. **Advanced → caching** can instead set a fixed duration; optional-provider URLs always use that duration. Saving settings invalidates that profile’s cached links. Old profiles using the 60-second default move to reuse; custom durations stay fixed.
 
 ## Self-host without Docker
 

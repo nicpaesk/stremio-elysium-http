@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { AddonError } from './errors.js';
 import { providerInfo } from './providers/index.js';
 import { isPasswordHash } from './passwords.js';
-import { normalizeCacheTtl } from './cache-settings.js';
+import { normalizeCacheTtl, normalizePlaybackCacheMode } from './cache-settings.js';
 import { normalizeAiometadataUrl } from './metadata-url.js';
 import { Cache } from './cache.js';
 
@@ -45,6 +45,11 @@ export function validateProfile(input, previous) {
   const language = input.language ?? previous?.language ?? '';
   if (typeof language !== 'string' || language.length > 80 || /[\x00-\x1f\x7f]/.test(language)) throw new AddonError('INVALID_CONFIG', 'Enter a valid audio language filter.', 400);
   const cacheTtl = normalizeCacheTtl(input.cacheTtl, previous?.cacheTtl);
+  // Mode-less clients setting a playback duration still request timed caching.
+  // Unrelated edits retain the saved mode, or infer it from legacy durations.
+  const requestedMode = input.playbackCacheMode !== undefined ? input.playbackCacheMode
+    : input.cacheTtl && Object.hasOwn(input.cacheTtl, 'playback') ? 'ttl' : previous?.playbackCacheMode;
+  const playbackCacheMode = normalizePlaybackCacheMode(requestedMode, cacheTtl);
   if (input.clearAiometadataUrl !== undefined && typeof input.clearAiometadataUrl !== 'boolean') {
     throw new AddonError('INVALID_CONFIG', 'Choose whether to clear the saved AIOMetadata URL.', 400);
   }
@@ -53,12 +58,13 @@ export function validateProfile(input, previous) {
   const aiometadataUrl = input.clearAiometadataUrl ? ''
     : normalizeAiometadataUrl(input.aiometadataUrl === undefined ? '' : input.aiometadataUrl)
       || normalizeAiometadataUrl(previous?.aiometadataUrl || '');
-  return { elysiumKey, debridKey, debridProvider: provider.id, maxStreams, language: language.trim(), cacheTtl, aiometadataUrl };
+  return { elysiumKey, debridKey, debridProvider: provider.id, maxStreams, language: language.trim(), cacheTtl, playbackCacheMode, aiometadataUrl };
 }
 
 export function publicProfile(settings) {
   return { debridProvider: settings.debridProvider, maxStreams: settings.maxStreams, language: settings.language,
-    cacheTtl: normalizeCacheTtl(settings.cacheTtl), hasElysiumKey: true, hasDebridKey: settings.debridProvider !== 'none' && Boolean(settings.debridKey),
+    cacheTtl: normalizeCacheTtl(settings.cacheTtl), playbackCacheMode: normalizePlaybackCacheMode(settings.playbackCacheMode, settings.cacheTtl),
+    hasElysiumKey: true, hasDebridKey: settings.debridProvider !== 'none' && Boolean(settings.debridKey),
     hasAiometadataUrl: Boolean(settings.aiometadataUrl) };
 }
 

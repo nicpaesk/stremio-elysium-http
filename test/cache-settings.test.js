@@ -2,16 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createAddon } from '../src/addon.js';
 import { Cache } from '../src/cache.js';
-import { DEFAULT_CACHE_TTL, normalizeCacheTtl } from '../src/cache-settings.js';
+import { DEFAULT_CACHE_TTL, normalizeCacheTtl, normalizePlaybackCacheMode } from '../src/cache-settings.js';
 import { publicProfile, validateProfile } from '../src/profiles.js';
 
 const config = { addonToken: 'a'.repeat(64), publicBaseUrl: 'http://localhost:7000', maxStreams: 30,
   elysiumKey: 'els_test', debridProvider: 'alldebrid', debridKey: 'debrid-test', language: '' };
 
-function fixture(cacheTtl) {
+function fixture(cacheTtl, playbackCacheMode = 'ttl') {
   let time = 0;
   const calls = { metadata: 0, releases: 0, hoster: 0, playback: 0 };
-  const addon = createAddon({ ...config, cacheTtl }, {
+  const addon = createAddon({ ...config, cacheTtl, playbackCacheMode }, {
     now: () => time,
     metadata: async () => { calls.metadata++; return { name: 'Example Show', moviedb_id: 42 }; },
     elysium: {
@@ -40,6 +40,55 @@ test('old profiles expose cache defaults and partial edits preserve existing dur
   assert.deepEqual(validateProfile({ language: 'French' }, previous).cacheTtl, previous.cacheTtl);
   for (const bad of [NaN, Infinity, -Infinity, undefined]) {
     assert.throws(() => normalizeCacheTtl({ metadata: bad }), { status: 400 });
+  }
+});
+
+test('playback policy defaults to reuse and preserves legacy custom durations, including disabled caching', () => {
+  for (const cacheTtl of [undefined, {}, { metadata: 0 }, { playback: 60 }]) {
+    assert.equal(normalizePlaybackCacheMode(undefined, cacheTtl), 'reuse');
+    assert.equal(publicProfile({ ...config, cacheTtl }).playbackCacheMode, 'reuse');
+    assert.equal(validateProfile({}, { ...config, cacheTtl }).playbackCacheMode, 'reuse');
+  }
+  for (const seconds of [0, 7, 120, 3600]) {
+    const previous = { ...config, cacheTtl: { playback: seconds } };
+    assert.equal(normalizePlaybackCacheMode(undefined, previous.cacheTtl), 'ttl');
+    assert.equal(publicProfile(previous).playbackCacheMode, 'ttl');
+    assert.equal(validateProfile({ language: 'French' }, previous).playbackCacheMode, 'ttl');
+    assert.equal(validateProfile({ cacheTtl: { metadata: 0 } }, previous).playbackCacheMode, 'ttl');
+  }
+  assert.equal(validateProfile({ elysiumKey: config.elysiumKey }).playbackCacheMode, 'reuse');
+});
+
+test('explicit playback policy wins without discarding the saved duration', () => {
+  for (const mode of ['reuse', 'ttl']) {
+    for (const seconds of [0, 60, 120]) {
+      assert.equal(normalizePlaybackCacheMode(mode, { playback: seconds }), mode);
+      const saved = validateProfile({ playbackCacheMode: mode, cacheTtl: { playback: seconds } }, config);
+      assert.equal(saved.playbackCacheMode, mode);
+      assert.equal(publicProfile(saved).playbackCacheMode, mode);
+      assert.equal(validateProfile({ cacheTtl: { metadata: 1 } }, saved).playbackCacheMode, mode);
+      const changed = validateProfile({ playbackCacheMode: mode === 'reuse' ? 'ttl' : 'reuse' }, saved);
+      assert.equal(changed.cacheTtl.playback, seconds);
+      assert.equal(validateProfile({ playbackCacheMode: mode }, changed).cacheTtl.playback, seconds);
+    }
+  }
+});
+
+test('legacy API clients explicitly setting playback seconds request timed caching', () => {
+  const saved = validateProfile({ playbackCacheMode: 'reuse' }, config);
+  for (const seconds of [0, 60, 120]) {
+    const changed = validateProfile({ cacheTtl: { playback: seconds } }, saved);
+    assert.equal(changed.playbackCacheMode, 'ttl');
+    assert.equal(changed.cacheTtl.playback, seconds);
+  }
+  assert.equal(validateProfile({ language: 'French' }, saved).playbackCacheMode, 'reuse');
+  assert.equal(validateProfile({ cacheTtl: { hoster: 60 } }, saved).playbackCacheMode, 'reuse');
+});
+
+test('invalid playback modes are rejected instead of silently selecting a policy', () => {
+  for (const mode of [null, '', 'TTL', 'forever', false, 0, {}, []]) {
+    assert.throws(() => normalizePlaybackCacheMode(mode), { code: 'INVALID_CONFIG', status: 400 });
+    assert.throws(() => validateProfile({ playbackCacheMode: mode }, config), { code: 'INVALID_CONFIG', status: 400 });
   }
 });
 
@@ -84,6 +133,16 @@ test('release and playback results can outlive their metadata and hoster inputs'
   f.at(10000);
   await f.streams(); await f.play();
   assert.deepEqual(f.calls, { metadata: 2, releases: 2, hoster: 2, playback: 2 });
+});
+
+test('reuse policy retains the fixed playback duration for optional-provider URLs', async () => {
+  const f = fixture({ playback: 7 }, 'reuse');
+  const first = await f.play();
+  f.at(6999);
+  assert.equal(await f.play(), first);
+  f.at(7000);
+  assert.notEqual(await f.play(), first);
+  assert.equal(f.calls.playback, 2);
 });
 
 test('disabled caches retain no completed values, and individual entries may have a longer lifetime', async () => {

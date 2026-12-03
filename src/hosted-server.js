@@ -63,6 +63,7 @@ export function createHostedServer(config, options = {}) {
   const store = options.store || new ProfileStore({ ...config, cacheBudget: runtime.cacheBudget });
   const sharedOptions = {
     cacheBudget: runtime.cacheBudget, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState,
+    ...(runtime.playbackLinkCache ? { playbackLinkCache: runtime.playbackLinkCache } : {}),
     ...(runtime.publicMetadataCache ? { publicMetadataCache: runtime.publicMetadataCache } : {}),
     ...(runtime.accountBackoff ? { accountBackoff: runtime.accountBackoff } : {}),
   };
@@ -78,7 +79,8 @@ export function createHostedServer(config, options = {}) {
   });
   const cacheKey = profile => `${profile.uuid}:${profile.revision}`;
   const idleTtl = profile => Math.max(1800, ...Object.values(normalizeCacheTtl(profile.settings.cacheTtl))) * 1000;
-  const makeAddon = (profile, installToken) => addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl, addonToken: installToken }, sharedOptions);
+  const makeAddon = (profile, installToken) => addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl,
+    addonToken: installToken, playbackCacheRevision: profile.revision }, sharedOptions);
   async function useAddon(profile, installToken, operation) {
     const lease = pool.acquire(cacheKey(profile), () => makeAddon(profile, installToken), idleTtl(profile));
     const taskTracker = new WorkTracker();

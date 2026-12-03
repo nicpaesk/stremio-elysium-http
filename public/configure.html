@@ -92,15 +92,21 @@
           <details id="cache-settings" class="advanced-settings">
             <summary>Advanced · caching</summary>
             <div class="advanced-content">
-              <p class="section-description" id="cache-help">Choose how long this add-on reuses lookup results and links. These caches hold no video files. Durations are in seconds; 0 disables a cache.</p>
+              <p class="section-description" id="cache-help">Choose how this add-on reuses lookup results and links. These caches hold no video files. Durations are in seconds; 0 disables the corresponding timed cache.</p>
+              <fieldset id="playback-cache-mode" class="playback-cache-policy" aria-describedby="playback-cache-mode-help">
+                <legend>Elysium playback links</legend>
+                <label class="playback-cache-choice"><input type="radio" name="playbackCacheMode" value="reuse" checked><span>Reuse Elysium links while available</span></label>
+                <label class="playback-cache-choice"><input type="radio" name="playbackCacheMode" value="ttl"><span>Refresh after fixed duration</span></label>
+                <p class="field-help" id="playback-cache-mode-help">Reuse is the default: the server checks cached Elysium links on later playback requests. It cannot see errors inside your player. Optional providers always use the duration below.</p>
+              </fieldset>
               <div class="cache-grid">
                 <div><label for="cache-metadata">Title metadata <span class="optional">seconds</span></label><input id="cache-metadata" name="cacheMetadata" type="number" min="0" max="86400" step="1" value="3600" required aria-describedby="cache-help cache-metadata-help"><p class="field-help" id="cache-metadata-help">Default: 3600 (1 hour). Maximum: 86400 (24 hours).</p></div>
                 <div><label for="cache-releases">Elysium search and releases <span class="optional">seconds</span></label><input id="cache-releases" name="cacheReleases" type="number" min="0" max="86400" step="1" value="300" required aria-describedby="cache-help cache-releases-help"><p class="field-help" id="cache-releases-help">Default: 300 (5 minutes). Maximum: 86400 (24 hours).</p></div>
-                <div><label for="cache-hoster">1Fichier share links <span class="optional">seconds</span></label><input id="cache-hoster" name="cacheHoster" type="number" min="0" max="86400" step="1" value="1800" required aria-describedby="cache-help cache-hoster-help"><p class="field-help" id="cache-hoster-help">Default: 1800 (30 minutes). Maximum: 86400 (24 hours). Already-resolved Elysium links use the final playback URL duration instead.</p></div>
-                <div><label for="cache-playback">Final playback URLs <span class="optional">seconds</span></label><input id="cache-playback" name="cachePlayback" type="number" min="0" max="3600" step="1" value="60" required aria-describedby="cache-help cache-playback-help"><p class="field-help" id="cache-playback-help">Default: 60 (1 minute). Maximum: 3600 (1 hour). Longer durations may retain expired playback URLs.</p></div>
+                <div><label for="cache-hoster">1Fichier share links <span class="optional">seconds</span></label><input id="cache-hoster" name="cacheHoster" type="number" min="0" max="86400" step="1" value="1800" required aria-describedby="cache-help cache-hoster-help"><p class="field-help" id="cache-hoster-help">Default: 1800 (30 minutes). Maximum: 86400 (24 hours). Already-resolved Elysium links follow your playback policy instead.</p></div>
+                <div><label for="cache-playback">Optional provider / timed playback URLs <span class="optional">seconds</span></label><input id="cache-playback" name="cachePlayback" type="number" min="0" max="3600" step="1" value="60" required aria-describedby="cache-help cache-playback-help cache-playback-scope"><p class="field-help" id="cache-playback-help">Default: 60 (1 minute). Maximum: 3600 (1 hour). Longer durations may retain expired playback URLs.</p><p class="field-help" id="cache-playback-scope">Applies to optional providers; Elysium links use reuse mode.</p></div>
               </div>
               <button type="button" class="secondary" id="reset-cache-defaults">Restore cache defaults</button>
-              <p class="field-help">Saving a duration change clears your add-on caches. AIOStreams may cache its own results separately.</p>
+              <p class="field-help">Saving a cache setting change clears your add-on caches. Server restarts and cache limits can also remove saved links. AIOStreams may cache its own results separately.</p>
             </div>
           </details>
           <fieldset id="create-password-fields">

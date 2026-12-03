@@ -72,7 +72,7 @@ function inIpv6Range(value, prefix, bits) {
   return value >> shift === ipv6Number(prefix) >> shift;
 }
 
-function isPublicAddress(address, family) {
+export function isPublicAddress(address, family) {
   if (typeof address !== 'string' || address.includes('%') || isIP(address) !== family) return false;
   if (family === 4) return !blockedIpv4.some(([prefix, bits]) => inIpv4Range(ipv4Number(address), prefix, bits));
   if (family !== 6) return false;

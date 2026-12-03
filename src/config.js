@@ -2,6 +2,7 @@ import { httpUrl } from './http.js';
 import { providerInfo } from './providers/index.js';
 import { normalizeAiometadataUrl } from './metadata-url.js';
 import { loadRuntimeSettings } from './runtime-settings.js';
+import { normalizeCacheTtl, normalizePlaybackCacheMode } from './cache-settings.js';
 
 export function loadConfig(env = process.env) {
   const mode = env.APP_MODE || (env.ADDON_TOKEN ? 'single' : 'multi');
@@ -30,7 +31,10 @@ export function loadConfig(env = process.env) {
     if (/[\r\n]/.test(env[name])) throw new Error(`${name} must not contain line breaks.`);
   }
   if (!/^[a-zA-Z0-9_-]{32,128}$/.test(env.ADDON_TOKEN)) throw new Error('ADDON_TOKEN must contain 32–128 URL-safe characters.');
+  const cacheTtl = normalizeCacheTtl(env.PLAYBACK_CACHE_TTL_SECONDS === undefined || env.PLAYBACK_CACHE_TTL_SECONDS === ''
+    ? undefined : { playback: Number(env.PLAYBACK_CACHE_TTL_SECONDS) });
   return { ...common,
+    cacheTtl, playbackCacheMode: normalizePlaybackCacheMode(env.PLAYBACK_CACHE_MODE || undefined, cacheTtl),
     elysiumKey: env.ELYSIUM_API_KEY.trim(),
     debridProvider: provider.id, debridKey: provider.env ? env[provider.env].trim() : '',
     addonToken: env.ADDON_TOKEN, maxStreams, language: env.ELYSIUM_LANGUAGE || '',

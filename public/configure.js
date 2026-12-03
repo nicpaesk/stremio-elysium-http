@@ -77,6 +77,11 @@ function updateMetadataField() {
     : saved ? 'AIOMetadata is configured. Leave the URL blank to keep it, or enter a new URL to replace it.'
       : 'Leave empty to use Cinemeta.';
 }
+function updatePlaybackCacheMode() {
+  $('cache-playback-scope').textContent = form.elements.playbackCacheMode.value === 'ttl'
+    ? 'Applies to Elysium links and optional providers.'
+    : 'Applies to optional providers; Elysium links use reuse mode.';
+}
 function view(mode) {
   accountInputsChanged();
   $('configuration-form').hidden = !['create', 'edit'].includes(mode);
@@ -94,6 +99,7 @@ function view(mode) {
   $('save-button').textContent = mode === 'edit' ? 'Save changes' : 'Create my install link';
   updateKeyFields();
   updateMetadataField();
+  updatePlaybackCacheMode();
 }
 function clearProfile() {
   profile = null;
@@ -128,6 +134,8 @@ function showProfile(result) {
   $('language').value = result.settings.language;
   $('max-streams').value = result.settings.maxStreams;
   for (const [key, fallback] of Object.entries(cacheDefaults)) $(`cache-${key}`).value = result.settings.cacheTtl?.[key] ?? fallback;
+  form.elements.playbackCacheMode.value = result.settings.playbackCacheMode
+    ?? (Number($('cache-playback').value) === cacheDefaults.playback ? 'reuse' : 'ttl');
   $('elysium-key').value = ''; $('debrid-key').value = '';
   $('aiometadata-url').value = '';
   $('clear-aiometadata').checked = false;
@@ -204,9 +212,12 @@ $('clear-aiometadata').addEventListener('change', () => {
 for (const key of Object.keys(cacheDefaults)) {
   $(`cache-${key}`).addEventListener('invalid', () => { $('cache-settings').open = true; });
 }
+$('playback-cache-mode').addEventListener('change', updatePlaybackCacheMode);
 $('reset-cache-defaults').addEventListener('click', () => {
   if (busy || conflicted) return;
   for (const [key, value] of Object.entries(cacheDefaults)) $(`cache-${key}`).value = value;
+  form.elements.playbackCacheMode.value = 'reuse';
+  updatePlaybackCacheMode();
   status('Cache defaults restored in the form. Save the configuration to apply them.');
 });
 for (const id of ['elysium-key', 'debrid-key']) {
@@ -242,6 +253,7 @@ form.addEventListener('submit', async event => {
       aiometadataUrl: $('aiometadata-url').value.trim(),
       ...($('clear-aiometadata').checked ? { clearAiometadataUrl: true } : {}),
       cacheTtl: Object.fromEntries(Object.keys(cacheDefaults).map(key => [key, Number($(`cache-${key}`).value)])),
+      playbackCacheMode: form.elements.playbackCacheMode.value,
       ...(editing ? { uuid: profile.uuid, revision: profile.revision } : { password: $('create-password').value, remember: $('create-remember').checked }) };
     const result = await api('/api/profiles', editing ? 'PATCH' : 'POST', data);
     showProfile(result);
