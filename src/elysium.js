@@ -2,6 +2,14 @@ import { AddonError } from './errors.js';
 import { createRequester, readJson, httpUrl } from './http.js';
 
 const BASE = 'https://elysium-les5zamis.com/api/v1/';
+
+export function isDirectOneFichierUrl(value) {
+  const url = httpUrl(value, { httpsOnly: true });
+  return Boolean(url && !url.port && !url.search && !url.hash
+    && /^[a-z]-\d+\.1fichier\.com$/i.test(url.hostname)
+    && /^\/[a-z0-9]+$/i.test(url.pathname));
+}
+
 export class Elysium {
   constructor(apiKey, { fetchImpl, language = '', maxPages = 30, accountBackoff } = {}) {
     this.request = createRequester(fetchImpl, 15000, { accountBackoff, service: 'ELYSIUM', apiKey });
@@ -41,7 +49,7 @@ export class Elysium {
     }
     const target = httpUrl(response.headers.get('location'), { httpsOnly: true });
     await response.body?.cancel();
-    if (!target || !['1fichier.com', 'www.1fichier.com'].includes(target.hostname)) {
+    if (!target || target.port || (!['1fichier.com', 'www.1fichier.com'].includes(target.hostname) && !isDirectOneFichierUrl(target))) {
       throw new AddonError('ELYSIUM_INVALID_REDIRECT', 'Elysium returned an unexpected hoster URL.');
     }
     return target.href;

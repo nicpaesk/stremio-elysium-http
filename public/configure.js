@@ -48,9 +48,10 @@ function updateKeyFields() {
   const direct = selectedProvider() === 'onefichier';
   $('onefichier-key-help').hidden = !direct;
   $('onefichier-warning').hidden = !direct;
-  $('debrid-help').textContent = direct
+  $('debrid-help').textContent = (direct
     ? 'Use your 1Fichier Premium API key, not your account password.'
-    : 'Use an API key from your provider account, not your password. Your plan must support 1Fichier.';
+    : 'Use an API key from your provider account, not your password. Your plan must support 1Fichier.')
+    + ' Links already resolved by Elysium stream directly without using this provider.';
   $('debrid-key').setAttribute('aria-describedby', direct ? 'debrid-help onefichier-key-help onefichier-warning' : 'debrid-help');
   const editing = profile && !profile.legacy;
   const canKeep = editing && profile.settings.debridProvider === selectedProvider();

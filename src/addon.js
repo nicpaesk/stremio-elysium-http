@@ -1,16 +1,16 @@
 import { Cache } from './cache.js';
 import { normalizeCacheTtl } from './cache-settings.js';
 import { AddonError } from './errors.js';
-import { Elysium } from './elysium.js';
+import { Elysium, isDirectOneFichierUrl } from './elysium.js';
 import { createProvider, providerInfo } from './providers/index.js';
 import { httpUrl } from './http.js';
 import { createMetadataResolver, episodeIsConsistent } from './metadata.js';
-import { parseVideoId, metadataId, matchTitles, usableRelease, isVideo } from './matching.js';
+import { parseVideoId, metadataId, matchTitles, usableRelease, isVideo, isArchive } from './matching.js';
 import { WorkTracker, currentContext, runWithContext, trackWork } from './work.js';
 
 export const manifest = {
-  id: 'org.nicpaesk.elysium.http', version: '0.7.1', name: 'Elysium HTTP',
-  description: 'HTTP streams from Elysium, resolved through your selected playback provider.',
+  id: 'org.nicpaesk.elysium.http', version: '0.7.2', name: 'Elysium HTTP',
+  description: 'HTTP streams from Elysium. Ready-to-play links stream directly; share links use your selected playback provider.',
   resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
   types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],
   behaviorHints: { p2p: false },
@@ -83,7 +83,24 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, meta
     if (providerId !== provider.id) throw new AddonError('PROVIDER_CHANGED', 'The selected playback provider has changed. Refresh the stream list.', 404);
     return playbackCache.load(id, async () => {
       const hoster = await hosterCache.load(id, () => elysium.hosterLink(id));
-      const result = await debrid.resolve(hoster, id);
+      const direct = isDirectOneFichierUrl(hoster);
+      let result;
+      if (direct) {
+        // A generated download URL is already a playback URL. Do not retain it
+        // for the longer share-link TTL or submit it to a debrid provider.
+        hosterCache.delete(id);
+        const release = await elysium.get(`ddls/${id}`);
+        if (!release || !Number.isSafeInteger(release.id) || String(release.id) !== String(id)) {
+          throw new AddonError('ELYSIUM_INVALID_RESPONSE', 'Elysium returned invalid release details.');
+        }
+        // Elysium release labels may omit the extension, so retain the same
+        // movie/episode and archive checks used when listing its releases.
+        if (!['movie', 'tv'].includes(release.title?.type) || typeof release.file_name !== 'string'
+          || !release.file_name.trim() || isArchive(release.file_name)) {
+          throw new AddonError('UNSUPPORTED_FILE', 'This Elysium release is not a supported movie or episode file.');
+        }
+        result = { url: hoster, filename: release.file_name };
+      } else result = await debrid.resolve(hoster, id);
       const target = httpUrl(result.url);
       let decoded;
       try { decoded = decodeURIComponent(target?.href || ''); } catch { decoded = null; }
@@ -91,7 +108,7 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, meta
       if (!target || decoded === null || secrets.some(key => target.href.includes(key) || decoded.includes(key))) {
         throw new AddonError('INVALID_PLAYBACK_URL', 'The provider did not return a safe HTTP media URL.');
       }
-      if (!isVideo(result.filename)) throw new AddonError('UNSUPPORTED_FILE', 'This release is not a directly playable video file. Archives and season packs are not supported.');
+      if (!direct && !isVideo(result.filename)) throw new AddonError('UNSUPPORTED_FILE', 'This release is not a directly playable video file. Archives and season packs are not supported.');
       return target.href;
     });
   }

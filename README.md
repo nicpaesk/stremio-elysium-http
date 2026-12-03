@@ -4,6 +4,8 @@ A self-hosted add-on for Stremio, Nuvio and AIOStreams. Each user connects their
 
 Providers: **AllDebrid, Real-Debrid, Debrid-Link, Premiumize, and direct 1Fichier Premium (experimental)**. This is an independent integration, not an official service.
 
+1Fichier download-server links already returned by Elysium stream directly; the selected provider handles ordinary share links. These direct URLs use the final playback cache duration, not the longer share-link duration.
+
 ## Self-host without Docker
 
 Requires Git, **Node.js 24.5+** (use the current Node 24 LTS release), npm, and persistent writable storage. There are no npm dependencies or build steps. Run one application process; replicas would need coordinated jobs, limits and storage.
