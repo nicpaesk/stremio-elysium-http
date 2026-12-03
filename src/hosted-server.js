@@ -58,7 +58,7 @@ export function createHostedServer(config, options = {}) {
     await createProvider(settings).checkAccount();
     await verifyMetadataManifest(settings.aiometadataUrl);
   });
-  const cache = new Cache(30 * 60 * 1000, 100, options.now || Date.now);
+  const cache = new Cache(30 * 60 * 1000, config.profileCacheMaxEntries ?? 100, options.now || Date.now);
   const cacheKey = profile => `${profile.uuid}:${profile.revision}`;
   const createLimit = new RateLimit(10, 10 * 60 * 1000);
   const manageLimit = new RateLimit(60, 10 * 60 * 1000);
@@ -260,7 +260,7 @@ export function createHostedServer(config, options = {}) {
         addon = addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl, addonToken: installToken });
       }
       // Keep active instances at least as long as their longest cache duration.
-      // The 100-profile bound still permits eviction under memory pressure.
+      // The configured profile-count bound still permits earlier eviction.
       const idleTtl = Math.max(1800, ...Object.values(normalizeCacheTtl(profile.settings.cacheTtl))) * 1000;
       cache.set(cacheKey(profile), addon, idleTtl);
       if (manifestRoute) return send(200, { ...addon.manifest, behaviorHints: { ...addon.manifest.behaviorHints, configurable: true, configurationRequired: false } });

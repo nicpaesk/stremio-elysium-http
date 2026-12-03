@@ -16,10 +16,12 @@ export function loadConfig(env = process.env) {
     if (base.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)) throw new Error('Multi-user hosting requires an HTTPS PUBLIC_BASE_URL (HTTP is allowed for localhost development).');
     if (!/^[a-fA-F0-9]{64}$/.test(env.CONFIG_ENCRYPTION_KEY || '')) throw new Error('Set CONFIG_ENCRYPTION_KEY to 64 random hexadecimal characters.');
     const maxProfiles = Number(env.MAX_PROFILES || 10000);
+    const profileCacheMaxEntries = Number(env.PROFILE_CACHE_MAX_ENTRIES || 100);
     const trustedProxyHops = Number(env.TRUST_PROXY_HOPS || 0);
     if (!Number.isInteger(maxProfiles) || maxProfiles < 1 || maxProfiles > 1000000) throw new Error('MAX_PROFILES must be between 1 and 1000000.');
+    if (!Number.isInteger(profileCacheMaxEntries) || profileCacheMaxEntries < 1 || profileCacheMaxEntries > 100000) throw new Error('PROFILE_CACHE_MAX_ENTRIES must be an integer between 1 and 100000.');
     if (!Number.isInteger(trustedProxyHops) || trustedProxyHops < 0 || trustedProxyHops > 5) throw new Error('TRUST_PROXY_HOPS must be between 0 and 5.');
-    return { ...common, encryptionKey: env.CONFIG_ENCRYPTION_KEY, dataDir: env.DATA_DIR || './data', maxProfiles, trustedProxyHops };
+    return { ...common, encryptionKey: env.CONFIG_ENCRYPTION_KEY, dataDir: env.DATA_DIR || './data', maxProfiles, profileCacheMaxEntries, trustedProxyHops };
   }
   const provider = providerInfo(env.DEBRID_PROVIDER || 'alldebrid');
   for (const name of ['ELYSIUM_API_KEY', provider.env, 'ADDON_TOKEN']) {
