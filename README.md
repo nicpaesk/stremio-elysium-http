@@ -82,4 +82,4 @@ For a personal installation without the configuration website, use `APP_MODE=sin
 
 ## License
 
-[MIT](LICENSE). Node.js and the Docker base image retain their own licenses and third-party notices.
+[MIT](LICENSE). Node.js and the Docker base image retain their own licenses and third-party notices. [Provider logos](public/logos/NOTICE.md) retain their owners’ rights.

@@ -76,7 +76,17 @@ test('public setup serves local assets and an unconfigured manifest without priv
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
   assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
-  assert.match(await page.text(), /configuration-form/);
+  const html = await page.text();
+  assert.match(html, /configuration-form/);
+  const logoPaths = [...html.matchAll(/src="(\/assets\/logos\/[^"]+)"/g)].map(match => match[1]);
+  assert.equal(logoPaths.length, 5);
+  for (const path of logoPaths) {
+    const logo = await f.request(path);
+    assert.equal(logo.status, 200);
+    assert.equal(logo.headers.get('content-type'), 'image/svg+xml');
+    assert.match(await logo.text(), /<svg[ >]/);
+    assert.equal((await f.request(path, 'HEAD')).status, 200);
+  }
   for (const path of ['/assets/configure.js', '/assets/configure.css', '/health']) assert.equal((await f.request(path)).status, 200);
   const manifest = await (await f.request('/manifest.json')).json();
   assert.equal(manifest.behaviorHints.configurationRequired, true);

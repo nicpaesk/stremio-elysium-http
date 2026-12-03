@@ -18,6 +18,11 @@ const assets = new Map([
   ['/configure', ['configure.html', 'text/html; charset=utf-8']],
   ['/assets/configure.css', ['configure.css', 'text/css; charset=utf-8']],
   ['/assets/configure.js', ['configure.js', 'text/javascript; charset=utf-8']],
+  ['/assets/logos/alldebrid.svg', ['logos/alldebrid.svg', 'image/svg+xml']],
+  ['/assets/logos/realdebrid.svg', ['logos/realdebrid.svg', 'image/svg+xml']],
+  ['/assets/logos/debridlink.svg', ['logos/debridlink.svg', 'image/svg+xml']],
+  ['/assets/logos/premiumize.svg', ['logos/premiumize.svg', 'image/svg+xml']],
+  ['/assets/logos/onefichier.svg', ['logos/onefichier.svg', 'image/svg+xml']],
 ]);
 const unauthorized = () => new AddonError('UNAUTHORIZED', 'Sign in with the configuration UUID and password.', 401);
 const changed = () => new AddonError('PROFILE_CHANGED', 'This configuration changed. Reload it and try again.', 409);

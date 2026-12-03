@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240.00002 239.99999">
+  <title>Premiumize</title>
+  <g transform="translate(-5,47.6378)">
+    <circle cx="124" cy="-0.13780381" r="47.500004" fill="#aa0000"/>
+    <path d="M 125,64.830955 A 65.000004,62.531571 0 0 0 60,127.3622 v 65 h 130 v -65 A 65.000004,62.531571 0 0 0 125,64.830955 Z" fill="#aa0000"/>
+    <path d="m 5,97.3622 110,25 130,-130 c -33.22659,57.785446 -74.46413,116.99648 -120,185 z" fill="#ffcc00" fill-rule="evenodd"/>
+  </g>
+</svg>
