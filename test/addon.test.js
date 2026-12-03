@@ -83,7 +83,10 @@ test('HTTP integration: manifest, stream, CORS, token gate, HEAD and playback re
   assert.equal(manifest.headers.get('cache-control'), 'private, no-store');
   assert.equal((await manifest.json()).resources[0].name, 'stream');
   const streams = await fetch(`${origin}/${config.addonToken}/stream/series/tt0903747%3A1%3A1.json`);
-  assert.equal((await streams.json()).streams.length, 1);
+  const body = await streams.json();
+  assert.equal(body.streams.length, 1);
+  assert.equal(body.streams[0].title, 'Show.S01E01.1080p\nAudio: French\n1.00 GiB');
+  assert.equal(Object.hasOwn(body.streams[0], 'description'), false);
   const playUrl = `${origin}/${config.addonToken}/play/10`;
   assert.equal((await fetch(playUrl, { method: 'OPTIONS' })).status, 204);
   assert.equal((await fetch(playUrl, { method: 'HEAD' })).status, 200);
@@ -118,6 +121,11 @@ for (const [id, info] of Object.entries(PROVIDERS)) {
     const { addon, calls } = fixture(id);
     assert.equal(addon.manifest.name, `Elysium HTTP · ${info.name}`);
     const { streams } = await addon.streams('series', 'tt0903747:1:1');
+    for (const stream of streams) {
+      assert.equal(stream.title, 'Show.S01E01.1080p\nAudio: French\n1.00 GiB');
+      // Stremio aliases title to description and rejects a stream containing both.
+      assert.equal(Object.hasOwn(stream, 'description'), false);
+    }
     assert.match(streams[0].name, new RegExp(`Elysium · ${info.tag}`));
     assert.equal(streams[0].url, `${config.publicBaseUrl}/${config.addonToken}/play/${id}/10`);
     assert.ok(streams[0].behaviorHints.bingeGroup.startsWith(`elysium-${id}-`));

@@ -9,7 +9,7 @@ import { parseVideoId, metadataId, matchTitles, usableRelease, isVideo } from '.
 import { WorkTracker, currentContext, runWithContext, trackWork } from './work.js';
 
 export const manifest = {
-  id: 'org.nicpaesk.elysium.http', version: '0.7.0', name: 'Elysium HTTP',
+  id: 'org.nicpaesk.elysium.http', version: '0.7.1', name: 'Elysium HTTP',
   description: 'HTTP streams from Elysium, resolved through your selected playback provider.',
   resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
   types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],
@@ -64,7 +64,8 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, meta
         const size = Number(release.size_bytes);
         const description = [release.file_name, language && `Audio: ${language}`, subs && `Subs: ${subs}`, size > 0 && `${(size / 1024 ** 3).toFixed(2)} GiB`].filter(Boolean).join('\n');
         return {
-          name: `Elysium · ${provider.tag}\n${quality}`, title: description, description,
+          // Stremio treats title as an alias of description and rejects both together.
+          name: `Elysium · ${provider.tag}\n${quality}`, title: description,
           url: `${config.publicBaseUrl}/${config.addonToken}/play/${provider.id}/${release.id}`,
           behaviorHints: {
             notWebReady: true, filename: release.file_name,
