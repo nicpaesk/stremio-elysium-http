@@ -1,11 +1,17 @@
 const $ = id => document.getElementById(id);
 const form = $('configuration-form');
 const names = { alldebrid: 'AllDebrid', realdebrid: 'Real-Debrid', debridlink: 'Debrid-Link', premiumize: 'Premiumize' };
-let managementToken = new URLSearchParams(location.hash.slice(1)).get('manage') || '';
-let savedProvider = null;
-let managementUrl = managementToken ? `${location.origin}/configure#manage=${encodeURIComponent(managementToken)}` : '';
+const initialHash = new URLSearchParams(location.hash.slice(1));
+let managementToken = initialHash.get('manage') || '';
+let requestedUuid = initialHash.get('profile') || '';
+const legacyAccess = initialHash.get('legacy') === '1';
+let profile = null;
 let busy = false;
+let conflicted = false;
+let action = '';
 const selectedProvider = () => form.elements.debridProvider.value;
+const buttons = ['save-button', 'login-button', 'claim-button', 'logout-button', 'rotate-button', 'password-button', 'delete-button', 'reload-button', 'confirm-action', 'cancel-action', 'new-setup-button', 'show-login-button'];
+const accessButtons = ['save-button', 'rotate-button', 'password-button', 'delete-button'];
 
 function status(message, kind = '') {
   $('status').textContent = message;
@@ -13,115 +19,294 @@ function status(message, kind = '') {
 }
 function setBusy(value) {
   busy = value;
-  $('save-button').disabled = value;
-  $('delete-button').disabled = value;
-  form.setAttribute('aria-busy', String(value));
+  for (const id of buttons) $(id).disabled = value || (conflicted && accessButtons.includes(id));
+  for (const id of ['configuration-form', 'login-form', 'claim-form', 'action-form']) $(id).setAttribute('aria-busy', String(value));
 }
+function clearPasswords(container = document) {
+  container.querySelectorAll('input[type="password"]').forEach(input => {
+    if (!['elysium-key', 'debrid-key'].includes(input.id)) { input.value = ''; input.setCustomValidity(''); }
+  });
+}
+function clearCopyFallbacks() { document.querySelectorAll('.copy-fallback').forEach(element => element.remove()); }
 function updateKeyFields() {
   $('debrid-key-label').textContent = `${names[selectedProvider()]} API key`;
-  const canKeep = Boolean(managementToken && savedProvider === selectedProvider());
+  const editing = profile && !profile.legacy;
+  const canKeep = editing && profile.settings.debridProvider === selectedProvider();
   $('debrid-key').required = !canKeep;
   $('debrid-key').placeholder = canKeep ? 'Saved securely · leave blank to keep' : 'Paste your API key';
-  $('elysium-key').required = !savedProvider;
-  $('elysium-key').placeholder = savedProvider ? 'Saved securely · leave blank to keep' : 'els_…';
+  $('elysium-key').required = !editing;
+  $('elysium-key').placeholder = editing ? 'Saved securely · leave blank to keep' : 'els_…';
 }
-async function api(path, method, data) {
-  const response = await fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), cache: 'no-store', credentials: 'omit' });
-  let result;
-  try { result = await response.json(); } catch { throw new Error('The server could not complete this request. Try again shortly.'); }
-  if (!response.ok) throw new Error(result.error?.message || 'The request could not be completed.');
-  return result;
-}
-function showResult(result, edited = false) {
-  document.querySelectorAll('.copy-fallback').forEach(element => element.remove());
-  $('before-install').hidden = true;
-  $('install-result').hidden = false;
-  $('management-actions').hidden = false;
-  $('manifest-url').value = result.manifestUrl;
-  $('install-stremio').href = result.installUrl;
-  if (result.managementUrl) {
-    managementUrl = result.managementUrl;
-    managementToken = new URLSearchParams(new URL(managementUrl).hash.slice(1)).get('manage');
-    history.replaceState(null, '', `/configure#manage=${encodeURIComponent(managementToken)}`);
-  }
-  savedProvider = result.settings.debridProvider;
-  form.elements.debridProvider.value = savedProvider;
-  $('language').value = result.settings.language;
-  $('max-streams').value = result.settings.maxStreams;
-  $('elysium-key').value = '';
-  $('debrid-key').value = '';
-  $('form-title').textContent = 'Manage your setup';
-  $('mode-badge').textContent = 'Saved configuration';
-  $('save-button').textContent = 'Save and renew install link';
-  if (edited) $('reinstall-note').textContent = 'Your old install link has been revoked. Reinstall this new link in your player. Your management link stays the same.';
+function view(mode) {
+  $('configuration-form').hidden = !['create', 'edit'].includes(mode);
+  $('login-form').hidden = mode !== 'login';
+  $('claim-form').hidden = mode !== 'claim';
+  $('account-nav').hidden = ['edit', 'claim'].includes(mode);
+  $('signed-in-bar').hidden = mode !== 'edit';
+  $('management-actions').hidden = mode !== 'edit';
+  $('create-password-fields').hidden = mode !== 'create';
+  $('create-password-fields').disabled = mode !== 'create';
+  $('new-setup-button').classList.toggle('active', mode === 'create');
+  $('show-login-button').classList.toggle('active', mode === 'login');
+  $('new-setup-button').setAttribute('aria-pressed', String(mode === 'create'));
+  $('show-login-button').setAttribute('aria-pressed', String(mode === 'login'));
+  $('form-title').textContent = { create: 'Make it yours', login: 'Welcome back', edit: 'Manage your setup', claim: 'Upgrade your access' }[mode];
+  $('mode-badge').textContent = { create: 'Personal setup', login: 'Saved configuration', edit: 'Signed in', claim: 'Existing setup' }[mode];
+  $('save-button').textContent = mode === 'edit' ? 'Save changes' : 'Create my install link';
   updateKeyFields();
 }
+function clearProfile() {
+  profile = null;
+  conflicted = false;
+  $('reload-button').hidden = true;
+  $('install-result').hidden = true;
+  $('before-install').hidden = false;
+  $('manifest-url').value = '';
+  $('profile-uuid').value = '';
+  $('install-stremio').href = '#';
+  form.reset();
+  $('elysium-key').value = ''; $('debrid-key').value = '';
+  clearPasswords(); clearCopyFallbacks();
+  if ($('access-dialog').open) $('access-dialog').close();
+}
+function showProfile(result) {
+  profile = result;
+  requestedUuid = result.uuid;
+  conflicted = false;
+  $('reload-button').hidden = true;
+  clearCopyFallbacks(); clearPasswords();
+  form.elements.debridProvider.value = result.settings.debridProvider;
+  $('language').value = result.settings.language;
+  $('max-streams').value = result.settings.maxStreams;
+  $('elysium-key').value = ''; $('debrid-key').value = '';
+  $('login-uuid').value = result.uuid;
+  $('legacy-access-note').hidden = true;
+  if (result.legacy) {
+    $('claim-uuid').value = result.uuid;
+    view('claim');
+    return;
+  }
+  managementToken = '';
+  history.replaceState(null, '', `/configure#profile=${encodeURIComponent(result.uuid)}`);
+  $('manifest-url').value = result.manifestUrl;
+  $('profile-uuid').value = result.uuid;
+  $('install-stremio').href = result.installUrl;
+  $('before-install').hidden = true;
+  $('install-result').hidden = false;
+  $('reinstall-note').textContent = 'Keep your installation link private: it grants streaming access through your accounts. Saving preferences keeps this link.';
+  view('edit');
+}
+async function api(path, method, data) {
+  let response;
+  try {
+    response = await fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), cache: 'no-store', credentials: 'same-origin' });
+  } catch { throw new Error('Could not reach this server. Please try again.'); }
+  let result;
+  try { result = response.status === 204 ? {} : await response.json(); }
+  catch { throw new Error('The server could not complete this request. Try again shortly.'); }
+  if (!response.ok) {
+    const error = new Error(result.error?.message || 'The request could not be completed.');
+    error.status = response.status;
+    error.code = result.error?.code;
+    throw error;
+  }
+  return result;
+}
+function handleError(error, inDialog = false) {
+  if (error.status === 409 && profile && !profile.legacy) {
+    conflicted = true;
+    if ($('access-dialog').open) $('access-dialog').close();
+    $('reload-button').hidden = false;
+    status('This configuration changed in another request. Reload the saved configuration, review it, and try again. Your changes have not been resubmitted.', 'error');
+    return;
+  }
+  if (error.status === 401 && ['AUTH_REQUIRED', 'UNAUTHORIZED'].includes(error.code) && profile && !profile.legacy && (!inDialog || error.code === 'AUTH_REQUIRED')) {
+    const uuid = profile.uuid;
+    clearProfile();
+    $('login-uuid').value = uuid;
+    view('login');
+    status('Please sign in again to edit this configuration.', 'error');
+    return;
+  }
+  if (inDialog) {
+    $('action-status').textContent = error.message;
+    $('action-status').dataset.kind = 'error';
+  } else status(error.message, 'error');
+}
+function matchingPasswords(passwordId, confirmId) {
+  const input = $(confirmId);
+  input.setCustomValidity($(passwordId).value === input.value ? '' : 'Passwords do not match.');
+  const valid = input.reportValidity();
+  return valid;
+}
+for (const [passwordId, confirmId] of [['create-password', 'create-confirm'], ['claim-password', 'claim-confirm'], ['new-password', 'new-confirm']]) {
+  for (const id of [passwordId, confirmId]) $(id).addEventListener('input', () => $(confirmId).setCustomValidity(''));
+}
 for (const input of form.elements.debridProvider) input.addEventListener('change', () => { $('debrid-key').value = ''; updateKeyFields(); });
+$('new-setup-button').addEventListener('click', () => {
+  if (busy) return;
+  managementToken = ''; requestedUuid = '';
+  clearProfile(); history.replaceState(null, '', '/configure');
+  $('legacy-access-note').hidden = true;
+  view('create'); status('');
+});
+$('show-login-button').addEventListener('click', () => {
+  if (busy) return;
+  clearPasswords(); view('login'); status(''); $('login-uuid').focus();
+});
 form.addEventListener('submit', async event => {
   event.preventDefault();
-  if (busy) return;
-  setBusy(true);
-  status('Checking your accounts and saving your configuration…');
-  const editing = Boolean(managementToken);
+  if (busy || conflicted) return;
+  const editing = Boolean(profile && !profile.legacy);
+  if (!editing && !matchingPasswords('create-password', 'create-confirm')) return;
+  setBusy(true); status('Checking your accounts and saving your configuration…');
   try {
     const data = { elysiumKey: $('elysium-key').value, debridKey: $('debrid-key').value, debridProvider: selectedProvider(),
-      language: $('language').value, maxStreams: Number($('max-streams').value), ...(editing ? { managementToken } : {}) };
+      language: $('language').value, maxStreams: Number($('max-streams').value),
+      ...(editing ? { uuid: profile.uuid, revision: profile.revision } : { password: $('create-password').value, remember: $('create-remember').checked }) };
     const result = await api('/api/profiles', editing ? 'PATCH' : 'POST', data);
-    showResult(result, editing);
-    status(editing ? 'Changes saved. Install the renewed link in your player.' : 'Your private install link is ready. Save your management link too.', 'success');
-    $('install-result').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'nearest' });
-  } catch (error) { status(error.message || 'Could not reach this server. Please try again.', 'error'); }
+    showProfile(result);
+    status(editing ? 'Changes saved. Your installation link is unchanged; refresh the stream list in your player.' : 'Your private install link is ready. Save your UUID and password in your password manager.', 'success');
+    if (!editing) $('install-result').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'nearest' });
+  } catch (error) { handleError(error); }
+  finally { clearPasswords(form); setBusy(false); }
+});
+$('login-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy) return;
+  setBusy(true); status('Signing in…');
+  try {
+    showProfile(await api('/api/login', 'POST', { uuid: $('login-uuid').value.trim(), password: $('login-password').value, remember: $('login-remember').checked }));
+    status('Signed in. Leave saved API keys blank to keep them.', 'success');
+  } catch (error) { handleError(error); }
+  finally { clearPasswords($('login-form')); setBusy(false); }
+});
+$('claim-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy || !matchingPasswords('claim-password', 'claim-confirm')) return;
+  setBusy(true); status('Setting your editing password…');
+  try {
+    showProfile(await api('/api/profiles/claim', 'POST', { managementToken, password: $('claim-password').value, remember: $('claim-remember').checked }));
+    status('Password set. Your installation link is unchanged, and the old management link is disabled. Save your UUID and password.', 'success');
+  } catch (error) { handleError(error); }
+  finally { clearPasswords($('claim-form')); setBusy(false); }
+});
+$('logout-button').addEventListener('click', async () => {
+  if (busy) return;
+  setBusy(true);
+  try {
+    await api('/api/logout', 'POST', {});
+    const uuid = profile?.uuid || requestedUuid;
+    clearProfile(); $('login-uuid').value = uuid; view('login');
+    status('Signed out. Your installed add-on continues to work.', 'success');
+  } catch (error) { handleError(error); }
+  finally { setBusy(false); }
+});
+$('reload-button').addEventListener('click', async () => {
+  if (busy || !profile) return;
+  setBusy(true);
+  try {
+    showProfile(await api('/api/session', 'POST', { uuid: profile.uuid }));
+    status('Latest saved settings loaded. Review them before making further changes.', 'success');
+  } catch (error) { handleError(error); }
   finally { setBusy(false); }
 });
 
 async function copy(value, button) {
+  if (!value) return;
   try {
     await navigator.clipboard.writeText(value);
     const original = button.textContent;
     button.textContent = 'Copied';
     setTimeout(() => { button.textContent = original; }, 1800);
   } catch {
-    // Copy remains possible on browsers without Clipboard API permission.
     const input = document.createElement('textarea');
     button.parentElement.querySelectorAll('.copy-fallback').forEach(element => element.remove());
-    input.className = 'copy-fallback';
-    input.value = value; input.readOnly = true; input.setAttribute('aria-label', 'Select and copy this private link');
+    input.className = 'copy-fallback'; input.value = value; input.readOnly = true;
+    input.setAttribute('aria-label', 'Select and copy this value');
     button.after(input); input.focus(); input.select();
-    status('Select and copy the link shown below the button.', '');
+    status('Select and copy the value shown below the button.');
   }
 }
 $('copy-manifest').addEventListener('click', event => copy($('manifest-url').value, event.currentTarget));
-$('copy-management').addEventListener('click', event => copy(managementUrl, event.currentTarget));
-$('delete-button').addEventListener('click', async () => {
-  if (busy || !confirm('Delete this configuration and revoke its installation links? You can create a new setup later.')) return;
-  setBusy(true);
+$('copy-uuid').addEventListener('click', event => copy($('profile-uuid').value, event.currentTarget));
+
+const actions = {
+  rotate: ['Regenerate installation link', 'This revokes your old installation link. Reinstall the new link in every player. Your UUID, password and settings stay the same.', 'Regenerate link'],
+  password: ['Change your password', 'Other editing sessions will be signed out. Your existing installation link will keep working.', 'Change password'],
+  delete: ['Delete this configuration', 'This permanently deletes the saved setup and revokes its installation link. Already-issued provider media URLs may work until they expire.', 'Delete configuration'],
+};
+function openAction(type) {
+  if (busy || conflicted || !profile || profile.legacy) return;
+  action = type;
+  $('action-form').reset(); clearPasswords($('action-form'));
+  $('action-title').textContent = actions[type][0];
+  $('action-description').textContent = actions[type][1];
+  $('confirm-action').textContent = actions[type][2];
+  $('confirm-action').classList.toggle('destructive', type === 'delete');
+  $('action-uuid').value = profile.uuid;
+  $('new-password-fields').hidden = type !== 'password';
+  $('new-password').disabled = type !== 'password'; $('new-confirm').disabled = type !== 'password';
+  $('action-status').textContent = '';
+  $('new-confirm').setCustomValidity('');
+  $('access-dialog').showModal(); $('action-password').focus();
+}
+$('rotate-button').addEventListener('click', () => openAction('rotate'));
+$('password-button').addEventListener('click', () => openAction('password'));
+$('delete-button').addEventListener('click', () => openAction('delete'));
+$('cancel-action').addEventListener('click', () => { if (!busy) $('access-dialog').close(); });
+$('access-dialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+$('access-dialog').addEventListener('close', () => clearPasswords($('action-form')));
+$('action-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy || !profile || conflicted) return;
+  if (action === 'password' && !matchingPasswords('new-password', 'new-confirm')) return;
+  setBusy(true); $('action-status').textContent = 'Saving…'; $('action-status').dataset.kind = '';
+  const data = { uuid: profile.uuid, revision: profile.revision, currentPassword: $('action-password').value };
   try {
-    await api('/api/profiles', 'DELETE', { managementToken });
-    managementToken = ''; managementUrl = ''; savedProvider = null;
-    document.querySelectorAll('.copy-fallback').forEach(element => element.remove());
-    history.replaceState(null, '', '/configure');
-    form.reset(); $('elysium-key').value = ''; $('debrid-key').value = '';
-    $('install-result').hidden = true; $('management-actions').hidden = true; $('before-install').hidden = false;
-    $('manifest-url').value = ''; $('install-stremio').href = '#';
-    $('reinstall-note').textContent = 'Keep both links private. Your installation link grants streaming access through your accounts.';
-    $('form-title').textContent = 'Make it yours'; $('mode-badge').textContent = 'Personal setup'; $('save-button').textContent = 'Create my install link';
-    updateKeyFields();
-    status('Configuration deleted. Its installation and management links are now revoked.', 'success');
-  } catch (error) { status(error.message || 'Could not delete the configuration.', 'error'); }
-  finally { setBusy(false); }
+    if (action === 'delete') {
+      await api('/api/profiles', 'DELETE', data);
+      managementToken = ''; requestedUuid = '';
+      clearProfile(); $('login-uuid').value = ''; history.replaceState(null, '', '/configure'); view('create');
+      status('Configuration deleted. Its installation link and editing sessions are revoked.', 'success');
+    } else {
+      const result = action === 'password'
+        ? await api('/api/profiles/password', 'POST', { ...data, newPassword: $('new-password').value, remember: $('action-remember').checked })
+        : await api('/api/profiles/rotate', 'POST', data);
+      $('access-dialog').close(); showProfile(result);
+      if (action === 'rotate') {
+        $('reinstall-note').textContent = 'Your old installation link is revoked. Install this new link in every player. Your UUID and password are unchanged.';
+        status('New installation link created. Reinstall it in your players.', 'success');
+      } else status('Password changed. Update your password manager. Your installation link is unchanged.', 'success');
+    }
+  } catch (error) { handleError(error, true); }
+  finally { clearPasswords($('action-form')); setBusy(false); }
 });
 
 async function start() {
-  if (!managementToken) return;
+  view(requestedUuid ? 'login' : 'create');
+  $('login-uuid').value = requestedUuid;
+  $('legacy-access-note').hidden = !legacyAccess;
   setBusy(true);
-  status('Loading your saved configuration…');
   try {
-    showResult(await api('/api/profiles/read', 'POST', { managementToken }));
-    status('Your API keys stay hidden. Leave a key blank to keep it. Saving changes renews your install link.');
+    if (managementToken) {
+      status('Loading your existing configuration…');
+      showProfile(await api('/api/profiles/read', 'POST', { managementToken }));
+      status('Choose an editing password once. Your existing installation will keep working.');
+    } else {
+      const result = await api('/api/session', 'POST', requestedUuid ? { uuid: requestedUuid } : {});
+      showProfile(result);
+      status('Signed in. Leave saved API keys blank to keep them.');
+    }
   } catch (error) {
-    managementToken = ''; managementUrl = '';
-    history.replaceState(null, '', '/configure');
-    status(`${error.message} You can create a new configuration below.`, 'error');
+    if (managementToken) {
+      managementToken = ''; clearProfile(); view('login');
+      history.replaceState(null, '', '/configure');
+      status(`${error.message} If you already set a password, sign in with your UUID instead.`, 'error');
+    } else if (error.status !== 401) handleError(error);
   } finally { setBusy(false); }
 }
+// Back/forward navigation to a different profile must not reuse the visible editor.
+$('login-uuid').addEventListener('input', () => { $('legacy-access-note').hidden = !legacyAccess || $('login-uuid').value.trim() !== requestedUuid; });
+window.addEventListener('hashchange', () => location.reload());
 start();

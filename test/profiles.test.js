@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readdirSync, readFileSync } from 'node:fs';
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProfileStore, validateProfile } from '../src/profiles.js';
@@ -8,59 +10,191 @@ import { loadConfig } from '../src/config.js';
 import { RateLimit, clientAddress } from '../src/limits.js';
 
 const settings = { elysiumKey: 'els_test_private_123', debridKey: 'provider_private_456', debridProvider: 'alldebrid', maxStreams: 30, language: '' };
+const passwordHash = `scrypt-v1$${Buffer.alloc(16, 1).toString('base64url')}$${Buffer.alloc(32, 2).toString('base64url')}`;
+const replacementHash = `scrypt-v1$${Buffer.alloc(16, 3).toString('base64url')}$${Buffer.alloc(32, 4).toString('base64url')}`;
 function fixture(t, extra = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'elysium-store-'));
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  return { dataDir, encryptionKey: 'a1'.repeat(32), ...extra };
+  const stores = [];
+  const config = { dataDir, encryptionKey: 'a1'.repeat(32), ...extra };
+  t.after(() => {
+    for (const store of stores) if (!store.closed) store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const open = () => {
+    const store = new ProfileStore(config);
+    const originalClose = store.close.bind(store);
+    store.close = () => { originalClose(); store.closed = true; };
+    stores.push(store);
+    return store;
+  };
+  return { config, open };
 }
 
-test('profiles persist encrypted, with distinct hashed install and management capabilities', t => {
-  const config = fixture(t);
-  let store = new ProfileStore(config);
-  const a = store.create(settings), b = store.create({ ...settings, debridKey: 'second_private_key' });
-  assert.notEqual(a.installToken, a.managementToken);
+// Construct the exact pre-password schema independently of the current store.
+function legacyDatabase(config) {
+  const installToken = randomBytes(32).toString('base64url');
+  const managementToken = randomBytes(32).toString('base64url');
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const encrypt = (value, context) => {
+    const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', Buffer.from(config.encryptionKey, 'hex'), iv);
+    cipher.setAAD(Buffer.from(`elysium-profile-v1:${context}`));
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+    return [iv, cipher.getAuthTag(), ciphertext].map(part => part.toString('base64url')).join('.');
+  };
+  const db = new DatabaseSync(join(config.dataDir, 'profiles.sqlite'));
+  db.exec(`CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE profiles (id TEXT PRIMARY KEY, management_hash TEXT UNIQUE NOT NULL, encrypted TEXT NOT NULL,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);`);
+  db.prepare('INSERT INTO metadata VALUES (?, ?)').run('key-check', encrypt('elysium-profiles-v1', 'key-check'));
+  const id = digest(installToken);
+  db.prepare('INSERT INTO profiles VALUES (?, ?, ?, ?, ?)').run(id, digest(managementToken), encrypt({ settings, installToken }, id), 10, 10);
+  db.close();
+  return { installToken, managementToken, id };
+}
+
+test('new profiles persist encrypted behind UUIDs without issuing management links', t => {
+  const { config, open } = fixture(t);
+  let store = open();
+  const a = store.create(settings, passwordHash), b = store.create({ ...settings, debridKey: 'second_private_key' }, passwordHash);
+  assert.match(a.uuid, /^[a-f0-9-]{36}$/);
+  assert.notEqual(a.uuid, b.uuid);
   assert.notEqual(a.installToken, b.installToken);
+  assert.equal(a.managementToken, undefined);
+  assert.equal(a.authVersion, 1);
+  assert.equal(a.revision, 1);
+  assert.equal(a.passwordHash, passwordHash);
   assert.deepEqual(store.getByInstall(a.installToken).settings, settings);
-  assert.deepEqual(store.getByManagement(a.managementToken).settings, settings);
-  assert.throws(() => store.getByInstall(a.managementToken), { code: 'PROFILE_NOT_FOUND' });
+  assert.deepEqual(store.getByUuid(a.uuid.toUpperCase()).settings, settings);
   assert.throws(() => store.getByManagement(a.installToken), { code: 'PROFILE_NOT_FOUND' });
+  assert.throws(() => store.getByInstall(a.uuid), { code: 'PROFILE_NOT_FOUND' });
+  assert.throws(() => store.create(settings), { code: 'INVALID_PASSWORD_HASH' });
+  const session = store.issueSession(a.uuid, a.authVersion);
   for (const file of readdirSync(config.dataDir)) {
     const raw = readFileSync(join(config.dataDir, file));
-    for (const secret of [settings.elysiumKey, settings.debridKey, a.installToken, a.managementToken, 'second_private_key']) assert.equal(raw.includes(Buffer.from(secret)), false);
+    for (const secret of [settings.elysiumKey, settings.debridKey, a.installToken, session.token, 'second_private_key']) assert.equal(raw.includes(Buffer.from(secret)), false);
   }
   store.close();
   assert.throws(() => new ProfileStore({ ...config, encryptionKey: 'b2'.repeat(32) }), /does not match/);
-  store = new ProfileStore(config);
-  assert.deepEqual(store.getByInstall(b.installToken).settings, { ...settings, debridKey: 'second_private_key' });
-  store.close();
+  store = open();
+  assert.equal(store.getByUuid(a.uuid).installToken, a.installToken);
+  assert.equal(store.getBySession(session.token).uuid, a.uuid);
+  assert.equal(store.getByInstall(b.installToken).settings.debridKey, 'second_private_key');
 });
 
-test('updates renew installation links, preserve management access and reject stale edits', t => {
-  const store = new ProfileStore(fixture(t));
-  t.after(() => store.close());
-  const a = store.create(settings), b = store.create(settings);
-  const renewed = store.update(a.managementToken, a.id, { ...settings, language: 'French' });
-  assert.notEqual(renewed.installToken, a.installToken);
-  assert.equal(renewed.managementToken, a.managementToken);
+test('ordinary edits retain installation identity while rotation revokes only the old token', t => {
+  const store = fixture(t).open();
+  const a = store.create(settings, passwordHash), b = store.create(settings, passwordHash);
+  const updated = store.update(a.uuid, a.revision, { ...settings, language: 'French' });
+  assert.equal(updated.installToken, a.installToken);
+  assert.equal(updated.uuid, a.uuid);
+  assert.equal(updated.id, a.id);
+  assert.equal(updated.revision, a.revision + 1);
+  assert.equal(store.getByInstall(a.installToken).settings.language, 'French');
+  assert.throws(() => store.update(a.uuid, a.revision, settings), { status: 409 });
+  assert.throws(() => store.rotate(a.uuid, a.revision), { status: 409 });
+  const session = store.issueSession(a.uuid, a.authVersion);
+  const rotated = store.rotate(updated.uuid, updated.revision);
+  assert.notEqual(rotated.installToken, a.installToken);
+  assert.equal(rotated.uuid, a.uuid);
+  assert.equal(rotated.authVersion, a.authVersion);
   assert.throws(() => store.getByInstall(a.installToken), { status: 404 });
-  assert.equal(store.getByManagement(a.managementToken).settings.language, 'French');
-  assert.throws(() => store.update(a.managementToken, a.id, settings), { status: 409 });
-  store.remove(a.managementToken);
-  assert.throws(() => store.getByInstall(renewed.installToken), { status: 404 });
-  assert.throws(() => store.getByManagement(a.managementToken), { status: 404 });
+  assert.equal(store.getByInstall(rotated.installToken).uuid, a.uuid);
+  assert.equal(store.getBySession(session.token).installToken, rotated.installToken);
+  assert.throws(() => store.remove(a.uuid, updated.revision), { status: 409 });
+  store.remove(a.uuid, rotated.revision);
+  assert.throws(() => store.getByInstall(rotated.installToken), { status: 404 });
+  assert.throws(() => store.getBySession(session.token), { status: 401 });
   assert.ok(store.getByInstall(b.installToken));
 });
 
 test('capacity can be freed and encrypted records cannot be substituted between users', t => {
-  const store = new ProfileStore(fixture(t, { maxProfiles: 2 }));
-  t.after(() => store.close());
-  const a = store.create(settings), b = store.create(settings);
-  assert.throws(() => store.create(settings), { code: 'INSTANCE_FULL' });
+  const store = fixture(t, { maxProfiles: 2 }).open();
+  const a = store.create(settings, passwordHash), b = store.create(settings, passwordHash);
+  assert.throws(() => store.create(settings, passwordHash), { code: 'INSTANCE_FULL' });
   const row = store.db.prepare('SELECT encrypted FROM profiles WHERE id = ?').get(a.id);
   store.db.prepare('UPDATE profiles SET encrypted = ? WHERE id = ?').run(row.encrypted, b.id);
   assert.throws(() => store.getByInstall(b.installToken), { code: 'PROFILE_UNAVAILABLE' });
-  store.remove(a.managementToken);
-  assert.ok(store.create(settings));
+  store.remove(a.uuid, a.revision);
+  assert.ok(store.create(settings, passwordHash));
+});
+
+test('v0.3 migration preserves install URLs and allows a one-time password claim', t => {
+  const { config, open } = fixture(t);
+  const legacy = legacyDatabase(config);
+  let store = open();
+  const migrated = store.getByInstall(legacy.installToken);
+  assert.equal(migrated.id, legacy.id);
+  assert.equal(migrated.installToken, legacy.installToken);
+  assert.equal(migrated.passwordHash, null);
+  assert.equal(store.getByManagement(legacy.managementToken).uuid, migrated.uuid);
+  assert.throws(() => store.issueSession(migrated.uuid, migrated.authVersion), { status: 401 });
+  store.close();
+  store = open();
+  assert.equal(store.getByInstall(legacy.installToken).uuid, migrated.uuid);
+  assert.throws(() => store.claim(legacy.managementToken, 0, passwordHash), { status: 409 });
+  const claimed = store.claim(legacy.managementToken, migrated.revision, passwordHash);
+  assert.equal(claimed.uuid, migrated.uuid);
+  assert.equal(claimed.installToken, legacy.installToken);
+  assert.equal(claimed.authVersion, migrated.authVersion + 1);
+  assert.equal(claimed.revision, migrated.revision + 1);
+  assert.equal(claimed.passwordHash, passwordHash);
+  assert.throws(() => store.getByManagement(legacy.managementToken), { status: 404 });
+  assert.throws(() => store.claim(legacy.managementToken, claimed.revision, replacementHash), { status: 404 });
+  assert.equal(store.getByInstall(legacy.installToken).uuid, migrated.uuid);
+  assert.ok(store.issueSession(claimed.uuid, claimed.authVersion));
+});
+
+test('wrong encryption key cannot partially migrate a legacy database', t => {
+  const { config, open } = fixture(t);
+  const legacy = legacyDatabase(config);
+  assert.throws(() => new ProfileStore({ ...config, encryptionKey: 'b2'.repeat(32) }), /does not match/);
+  const db = new DatabaseSync(join(config.dataDir, 'profiles.sqlite'));
+  assert.equal(db.prepare('PRAGMA table_info(profiles)').all().some(row => row.name === 'uuid'), false);
+  db.close();
+  assert.equal(open().getByInstall(legacy.installToken).installToken, legacy.installToken);
+});
+
+test('password changes keep install URLs and invalidate sessions and stale edits', t => {
+  const store = fixture(t).open();
+  const a = store.create(settings, passwordHash), b = store.create(settings, passwordHash);
+  const first = store.issueSession(a.uuid, a.authVersion), second = store.issueSession(a.uuid, a.authVersion, { remember: true });
+  const other = store.issueSession(b.uuid, b.authVersion);
+  const updated = store.changePassword(a.uuid, a.authVersion, replacementHash);
+  assert.equal(updated.installToken, a.installToken);
+  assert.equal(updated.passwordHash, replacementHash);
+  assert.equal(updated.authVersion, a.authVersion + 1);
+  assert.throws(() => store.changePassword(a.uuid, a.authVersion, passwordHash), { status: 409 });
+  assert.throws(() => store.update(a.uuid, a.revision, settings), { status: 409 });
+  assert.throws(() => store.issueSession(a.uuid, a.authVersion), { status: 401 });
+  for (const session of [first, second]) assert.throws(() => store.getBySession(session.token), { status: 401 });
+  assert.equal(store.getBySession(other.token).uuid, b.uuid);
+  const newest = store.issueSession(a.uuid, updated.authVersion);
+  assert.equal(store.getBySession(newest.token).uuid, a.uuid);
+});
+
+test('sessions expire, are individually revocable, bounded per profile and removed with their owner', t => {
+  let now = 100;
+  const store = fixture(t, { now: () => now }).open();
+  const profile = store.create(settings, passwordHash);
+  const short = store.issueSession(profile.uuid, profile.authVersion);
+  const long = store.issueSession(profile.uuid, profile.authVersion, { remember: true });
+  assert.equal(short.expiresAt, now + 8 * 60 * 60 * 1000);
+  assert.equal(long.expiresAt, now + 30 * 24 * 60 * 60 * 1000);
+  now = short.expiresAt;
+  assert.throws(() => store.getBySession(short.token), { status: 401 });
+  assert.equal(store.getBySession(long.token).uuid, profile.uuid);
+  store.revokeSession(long.token);
+  assert.throws(() => store.getBySession(long.token), { status: 401 });
+  const sessions = [];
+  for (let i = 0; i < 12; i++) { now++; sessions.push(store.issueSession(profile.uuid, profile.authVersion)); }
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM profile_sessions').get().count, 10);
+  for (const session of sessions.slice(0, 2)) assert.throws(() => store.getBySession(session.token), { status: 401 });
+  for (const session of sessions.slice(2)) assert.equal(store.getBySession(session.token).uuid, profile.uuid);
+  assert.throws(() => store.getBySession(profile.installToken), { status: 401 });
+  store.remove(profile.uuid, profile.revision);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM profile_sessions').get().count, 0);
+  assert.throws(() => store.issueSession(profile.uuid, profile.authVersion));
+  assert.throws(() => store.update(profile.uuid, profile.revision, settings));
 });
 
 test('profile validation retains hidden keys only for the same provider and whitelists settings', () => {

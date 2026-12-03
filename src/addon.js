@@ -6,7 +6,7 @@ import { createRequester, readJson, httpUrl } from './http.js';
 import { parseVideoId, matchTitles, usableRelease, isVideo } from './matching.js';
 
 export const manifest = {
-  id: 'org.nicpaesk.elysium.http', version: '0.3.0', name: 'Elysium HTTP',
+  id: 'org.nicpaesk.elysium.http', version: '0.4.0', name: 'Elysium HTTP',
   description: 'HTTP streams from Elysium, resolved through your selected debrid account.',
   resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
   types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],

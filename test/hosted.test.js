@@ -3,17 +3,22 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from '../src/server.js';
 import { createAddon, manifest } from '../src/addon.js';
+import { ProfileStore } from '../src/profiles.js';
 
+const password = 'testing-password-one';
+const nextPassword = 'testing-password-two';
 const details = { elysiumKey: 'els_user_one_secret', debridKey: 'debrid_one_secret', debridProvider: 'alldebrid', language: '', maxStreams: 30 };
 const tokenOf = result => new URL(result.manifestUrl).pathname.split('/')[1];
-const managementOf = result => new URLSearchParams(new URL(result.managementUrl).hash.slice(1)).get('manage');
+const cookieOf = response => response.headers.get('set-cookie')?.split(';')[0];
 
 async function fixture(t, options = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'elysium-http-'));
   const config = { mode: 'multi', encryptionKey: 'a1'.repeat(32), dataDir, maxProfiles: 10, trustedProxyHops: 0 };
   const logs = [], verified = [], calls = [];
+  const serverOptions = typeof options === 'function' ? options(config) : options;
   const server = createServer(config, {
     logger: { error: x => logs.push(x) },
     verifyProfile: async settings => { verified.push(settings); },
@@ -24,21 +29,44 @@ async function fixture(t, options = {}) {
         releases: async () => { calls.push(['releases', settings.elysiumKey]); return [{ id: 10, title: { id: 1, type: 'movie' }, file_name: 'Movie.1080p.mkv', quality: '1080p', language: [settings.language || 'English'] }]; },
         hosterLink: async () => 'https://1fichier.com/?test',
       },
-      debrid: { resolve: async () => { calls.push(['resolve', settings.debridKey]); return { url: `https://cdn.example/${settings.elysiumKey === details.elysiumKey ? 'one' : 'two'}.mkv`, filename: 'Movie.mkv' }; } },
-    }), ...options,
+      debrid: { resolve: async () => {
+        calls.push(['resolve', settings.debridKey]);
+        const name = settings.debridKey === 'debrid_rotated_secret' ? 'updated' : settings.elysiumKey === details.elysiumKey ? 'one' : 'two';
+        return { url: `https://cdn.example/${name}.mkv`, filename: 'Movie.mkv' };
+      } },
+    }), ...serverOptions,
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  config.publicBaseUrl = `http://127.0.0.1:${server.address().port}`;
-  t.after(async () => { await new Promise(resolve => server.close(resolve)); rmSync(dataDir, { recursive: true, force: true }); });
-  const request = (path, method, body, extra = {}) => fetch(`${config.publicBaseUrl}${path}`, {
-    method, redirect: 'manual', ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { 'Content-Type': 'application/json', Origin: config.publicBaseUrl } }), ...extra,
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  config.publicBaseUrl = origin;
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); serverOptions.store?.close(); rmSync(dataDir, { recursive: true, force: true }); });
+  const request = (path, method, body, cookie, extra = {}) => fetch(`${origin}${path}`, {
+    method, redirect: 'manual',
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    headers: {
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json', Origin: config.publicBaseUrl }),
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    ...extra,
   });
-  const create = async body => {
-    const res = await request('/api/profiles', 'POST', body);
-    assert.equal(res.status, 201);
-    return res.json();
+  const create = async (body = details, remember = false) => {
+    const response = await request('/api/profiles', 'POST', { ...body, password, remember });
+    assert.equal(response.status, 201, await response.clone().text());
+    const cookie = cookieOf(response);
+    assert.ok(cookie);
+    return { profile: await response.json(), cookie, setCookie: response.headers.get('set-cookie') };
   };
-  return { request, create, config, logs, verified, calls };
+  const session = (cookie, uuid) => request('/api/session', 'POST', uuid ? { uuid } : {}, cookie);
+  return { request, create, session, config, origin, logs, verified, calls };
+}
+
+function assertPrivate(value) {
+  const serialized = JSON.stringify(value);
+  for (const secret of [details.elysiumKey, details.debridKey, password, nextPassword, 'els_user_two_secret', 'debrid_two_secret']) assert.ok(!serialized.includes(secret));
+  assert.equal(value.settings.elysiumKey, undefined);
+  assert.equal(value.settings.debridKey, undefined);
+  assert.equal(value.passwordHash, undefined);
+  assert.equal(value.managementUrl, undefined);
 }
 
 test('public setup serves local assets and an unconfigured manifest without private streams', async t => {
@@ -55,18 +83,20 @@ test('public setup serves local assets and an unconfigured manifest without priv
   assert.equal((await f.request('/stream/movie/tt0133093.json')).status, 404);
 });
 
-test('two users receive independent accounts, caches, links and playback redirects', async t => {
+test('two users receive independent accounts, caches, links, sessions and playback redirects', async t => {
   const f = await fixture(t);
-  const a = await f.create(details);
+  const a = await f.create();
   const b = await f.create({ ...details, elysiumKey: 'els_user_two_secret', debridKey: 'debrid_two_secret', language: 'French' });
-  for (const secret of [details.elysiumKey, details.debridKey, 'els_user_two_secret', 'debrid_two_secret']) assert.ok(!JSON.stringify([a, b]).includes(secret));
-  assert.notEqual(tokenOf(a), tokenOf(b));
-  assert.notEqual(managementOf(a), tokenOf(a));
-  for (const profile of [a, b]) {
-    const base = `/${tokenOf(profile)}`;
-    const manifest = await f.request(`${base}/manifest.json`);
-    assert.equal(manifest.headers.get('access-control-allow-origin'), '*');
-    assert.equal((await manifest.json()).behaviorHints.configurationRequired, false);
+  assertPrivate(a.profile); assertPrivate(b.profile);
+  assert.notEqual(a.profile.uuid, b.profile.uuid);
+  assert.notEqual(tokenOf(a.profile), tokenOf(b.profile));
+  for (const user of [a, b]) {
+    const profile = user.profile, base = `/${tokenOf(profile)}`;
+    const manifestResponse = await f.request(`${base}/manifest.json`);
+    assert.equal(manifestResponse.headers.get('access-control-allow-origin'), '*');
+    const manifest = await manifestResponse.json();
+    assert.equal(manifest.behaviorHints.configurationRequired, false);
+    assert.equal(manifest.behaviorHints.configurable, true);
     const getStreams = async () => (await (await f.request(`${base}/stream/movie/tt0133093.json`)).json()).streams;
     const [first, repeated] = await Promise.all([getStreams(), getStreams()]);
     assert.equal(first.length, 1); assert.deepEqual(first, repeated);
@@ -74,50 +104,159 @@ test('two users receive independent accounts, caches, links and playback redirec
     assert.equal((await f.request(`${base}/play/alldebrid/10`, 'HEAD')).status, 200);
     const play = await f.request(`${base}/play/alldebrid/10`);
     assert.equal(play.status, 302);
-    assert.equal(play.headers.get('location'), `https://cdn.example/${profile === a ? 'one' : 'two'}.mkv`);
+    assert.equal(play.headers.get('location'), `https://cdn.example/${user === a ? 'one' : 'two'}.mkv`);
     assert.equal((await f.request(`${base}/play/alldebrid/10`)).status, 302);
     assert.equal((await f.request(`${base}/play/realdebrid/10`)).status, 404);
+    const read = await f.session(user.cookie, profile.uuid);
+    assert.equal(read.status, 200); assertPrivate(await read.json());
   }
   assert.deepEqual(f.calls, [['releases', details.elysiumKey], ['resolve', details.debridKey], ['releases', 'els_user_two_secret'], ['resolve', 'debrid_two_secret']]);
-  assert.equal((await f.request(`/${managementOf(a)}/manifest.json`)).status, 404);
-  assert.equal((await f.request('/api/profiles/read', 'POST', { managementToken: tokenOf(a) })).status, 404);
+  assert.equal((await f.session(a.cookie, b.profile.uuid)).status, 401);
+  assert.equal((await f.request('/api/profiles', 'PATCH', { uuid: b.profile.uuid, revision: b.profile.revision, language: 'English' }, a.cookie)).status, 401);
+  assert.equal((await (await f.session(b.cookie)).json()).settings.language, 'French');
 });
 
-test('management never returns keys, edits rotate links, switching requires a new key and deletion revokes access', async t => {
+test('Configure identifies the profile without revealing keys or authorizing management', async t => {
   const f = await fixture(t);
-  const a = await f.create(details), managementToken = managementOf(a);
-  const read = await (await f.request('/api/profiles/read', 'POST', { managementToken })).json();
-  assert.equal(read.manifestUrl, a.manifestUrl);
-  assert.equal(read.settings.hasElysiumKey, true);
-  assert.ok(!JSON.stringify(read).includes(details.debridKey));
-  // Warm the cache before rotation, then ensure the cached add-on cannot serve the revoked link.
-  await f.request(`/${tokenOf(a)}/manifest.json`);
-  const updated = await f.request('/api/profiles', 'PATCH', { managementToken, elysiumKey: '', debridKey: '', language: 'French' });
-  assert.equal(updated.status, 200);
-  const b = await updated.json();
-  assert.equal(f.verified.at(-1).debridKey, details.debridKey);
-  assert.equal(b.managementUrl, a.managementUrl);
-  assert.equal((await f.request(`/${tokenOf(a)}/manifest.json`)).status, 404);
-  assert.equal((await f.request(`/${tokenOf(b)}/manifest.json`)).status, 200);
-  assert.equal((await f.request('/api/profiles', 'PATCH', { managementToken, debridProvider: 'realdebrid' })).status, 400);
-  const c = await (await f.request('/api/profiles', 'PATCH', { managementToken, debridProvider: 'realdebrid', debridKey: 'new_provider_key' })).json();
-  assert.equal((await (await f.request(`/${tokenOf(c)}/manifest.json`)).json()).name, 'Elysium HTTP · Real-Debrid');
-  assert.equal((await f.request(`/${tokenOf(c)}/play/alldebrid/10`)).status, 404);
-  assert.equal((await f.request('/api/profiles', 'DELETE', { managementToken })).status, 200);
-  assert.equal((await f.request(`/${tokenOf(c)}/manifest.json`)).status, 404);
-  assert.equal((await f.request('/api/profiles/read', 'POST', { managementToken })).status, 404);
+  const { profile, cookie } = await f.create();
+  const configured = await f.request(`/${tokenOf(profile)}/configure`);
+  assert.equal(configured.status, 302);
+  const target = new URL(configured.headers.get('location'), f.origin);
+  assert.equal(target.pathname, '/configure');
+  assert.equal(new URLSearchParams(target.hash.slice(1)).get('profile'), profile.uuid);
+  assert.equal((await f.session(undefined, profile.uuid)).status, 401);
+  assert.equal((await f.session(cookie)).status, 200);
+  assert.equal((await f.request('/api/profiles', 'PATCH', { uuid: profile.uuid, revision: profile.revision, installToken: tokenOf(profile), language: 'French' })).status, 401);
+  assert.equal((await f.request('/api/profiles/read', 'POST', { managementToken: tokenOf(profile) })).status, 404);
+  assert.equal((await f.request(`/${profile.uuid}/manifest.json`)).status, 404);
 });
 
-test('cross-origin submissions, malformed bodies and excessive requests are rejected', async t => {
+test('saving retains the install URL, refreshes account caches and rejects stale revisions', async t => {
+  const f = await fixture(t);
+  const { profile, cookie } = await f.create();
+  const base = `/${tokenOf(profile)}`;
+  const first = await (await f.request(`${base}/stream/movie/tt0133093.json`)).json();
+  assert.match(first.streams[0].title, /English/);
+  assert.equal((await f.request(`${base}/play/alldebrid/10`)).headers.get('location'), 'https://cdn.example/one.mkv');
+  const updated = await f.request('/api/profiles', 'PATCH', { uuid: profile.uuid, revision: profile.revision, elysiumKey: '', debridKey: 'debrid_rotated_secret', language: 'French' }, cookie);
+  assert.equal(updated.status, 200, await updated.clone().text());
+  const next = await updated.json();
+  assertPrivate(next);
+  assert.equal(next.uuid, profile.uuid);
+  assert.equal(next.manifestUrl, profile.manifestUrl);
+  assert.ok(next.revision > profile.revision);
+  assert.equal(f.verified.at(-1).elysiumKey, details.elysiumKey);
+  assert.equal(f.verified.at(-1).debridKey, 'debrid_rotated_secret');
+  const refreshed = await (await f.request(`${base}/stream/movie/tt0133093.json`)).json();
+  assert.match(refreshed.streams[0].title, /French/);
+  assert.equal((await f.request(`${base}/play/alldebrid/10`)).headers.get('location'), 'https://cdn.example/updated.mkv');
+  assert.deepEqual(f.calls, [['releases', details.elysiumKey], ['resolve', details.debridKey], ['releases', details.elysiumKey], ['resolve', 'debrid_rotated_secret']]);
+  assert.equal((await f.request('/api/profiles', 'PATCH', { uuid: profile.uuid, revision: profile.revision, language: 'English' }, cookie)).status, 409);
+  assert.equal((await (await f.session(cookie)).json()).settings.language, 'French');
+  assert.equal((await f.request('/api/profiles', 'PATCH', { uuid: profile.uuid, revision: next.revision, debridProvider: 'realdebrid', debridKey: '' }, cookie)).status, 400);
+  const switched = await f.request('/api/profiles', 'PATCH', { uuid: profile.uuid, revision: next.revision, debridProvider: 'realdebrid', debridKey: 'new_provider_key' }, cookie);
+  assert.equal(switched.status, 200);
+  assert.equal((await switched.json()).manifestUrl, profile.manifestUrl);
+  assert.equal((await f.request(`${base}/play/alldebrid/10`)).status, 404);
+  assert.equal((await (await f.request(`${base}/manifest.json`)).json()).name, 'Elysium HTTP · Real-Debrid');
+});
+
+test('explicit rotation revokes the old install URL while keeping UUID and editor session', async t => {
+  const f = await fixture(t);
+  const { profile, cookie } = await f.create();
+  await f.request(`/${tokenOf(profile)}/manifest.json`);
+  const body = { uuid: profile.uuid, revision: profile.revision, currentPassword: password };
+  assert.equal((await f.request('/api/profiles/rotate', 'POST', { ...body, currentPassword: 'wrong-password' }, cookie)).status, 401);
+  assert.equal((await f.request(`/${tokenOf(profile)}/manifest.json`)).status, 200);
+  const response = await f.request('/api/profiles/rotate', 'POST', body, cookie);
+  assert.equal(response.status, 200);
+  const rotated = await response.json();
+  assert.equal(rotated.uuid, profile.uuid);
+  assert.notEqual(rotated.manifestUrl, profile.manifestUrl);
+  for (const suffix of ['manifest.json', 'configure', 'play/alldebrid/10']) assert.equal((await f.request(`/${tokenOf(profile)}/${suffix}`)).status, 404);
+  assert.equal((await f.request(`/${tokenOf(rotated)}/manifest.json`)).status, 200);
+  assert.equal((await (await f.session(cookie)).json()).manifestUrl, rotated.manifestUrl);
+});
+
+test('login sets protected cookies, invalid credentials look alike, and logout revokes the session', async t => {
+  const f = await fixture(t);
+  const { profile, cookie, setCookie } = await f.create();
+  assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /SameSite=Strict/i);
+  assert.match(setCookie, /Path=\//i);
+  assert.doesNotMatch(setCookie, /Max-Age=/i);
+  const wrong = await f.request('/api/login', 'POST', { uuid: profile.uuid, password: 'wrong-password' });
+  const missing = await f.request('/api/login', 'POST', { uuid: 'deadbeef-dead-4eef-beef-deadbeefdead', password: 'wrong-password' });
+  assert.equal(wrong.status, 401); assert.equal(missing.status, 401);
+  assert.deepEqual(await wrong.json(), await missing.json());
+  const logged = await f.request('/api/login', 'POST', { uuid: profile.uuid, password, remember: true });
+  assert.equal(logged.status, 200);
+  const maxAge = Number(logged.headers.get('set-cookie').match(/Max-Age=(\d+)/i)?.[1]);
+  assert.ok(maxAge >= 2591990 && maxAge <= 2592000);
+  const remembered = cookieOf(logged);
+  assert.notEqual(remembered, cookie);
+  assert.equal((await f.session(remembered)).status, 200);
+  const logout = await f.request('/api/logout', 'POST', {}, remembered);
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers.get('set-cookie'), /Max-Age=0/i);
+  assert.equal((await f.session(remembered)).status, 401);
+  assert.equal((await f.session(cookie)).status, 200);
+  assert.equal((await f.request(`/${tokenOf(profile)}/manifest.json`)).status, 200);
+});
+
+test('HTTPS hosting sets Secure session cookies', async t => {
+  const f = await fixture(t);
+  f.config.publicBaseUrl = 'https://addon.example';
+  const { setCookie } = await f.create();
+  assert.match(setCookie, /(?:^|;\s*)Secure(?:;|$)/i);
+  assert.match(setCookie, /HttpOnly/i);
+});
+
+test('password changes invalidate every earlier session and retain the install URL', async t => {
+  const f = await fixture(t);
+  const { profile, cookie } = await f.create();
+  const secondLogin = await f.request('/api/login', 'POST', { uuid: profile.uuid, password });
+  const secondCookie = cookieOf(secondLogin);
+  const response = await f.request('/api/profiles/password', 'POST', { uuid: profile.uuid, currentPassword: password, newPassword: nextPassword, remember: true }, cookie);
+  assert.equal(response.status, 200, await response.clone().text());
+  const next = await response.json();
+  assert.equal(next.manifestUrl, profile.manifestUrl);
+  const changedCookie = cookieOf(response);
+  assert.ok(changedCookie);
+  assert.notEqual(changedCookie, cookie);
+  assert.equal((await f.session(cookie)).status, 401);
+  assert.equal((await f.session(secondCookie)).status, 401);
+  assert.equal((await f.session(changedCookie)).status, 200);
+  assert.equal((await f.request('/api/login', 'POST', { uuid: profile.uuid, password })).status, 401);
+  assert.equal((await f.request('/api/login', 'POST', { uuid: profile.uuid, password: nextPassword })).status, 200);
+  assert.equal((await f.request(`/${tokenOf(profile)}/manifest.json`)).status, 200);
+});
+
+test('deletion requires the current password and revokes installation and all sessions', async t => {
+  const f = await fixture(t);
+  const a = await f.create(), b = await f.create();
+  const body = { uuid: a.profile.uuid, revision: a.profile.revision, currentPassword: password };
+  assert.equal((await f.request('/api/profiles', 'DELETE', { ...body, currentPassword: 'wrong-password' }, a.cookie)).status, 401);
+  assert.equal((await f.session(a.cookie)).status, 200);
+  assert.equal((await f.request('/api/profiles', 'DELETE', body, a.cookie)).status, 200);
+  assert.equal((await f.request(`/${tokenOf(a.profile)}/manifest.json`)).status, 404);
+  assert.equal((await f.session(a.cookie)).status, 401);
+  assert.equal((await f.request('/api/login', 'POST', { uuid: a.profile.uuid, password })).status, 401);
+  assert.equal((await f.session(b.cookie)).status, 200);
+  assert.equal((await f.request(`/${tokenOf(b.profile)}/manifest.json`)).status, 200);
+});
+
+test('cross-origin submissions, malformed bodies and excessive creation attempts are rejected', async t => {
   const f = await fixture(t);
   for (const origin of [undefined, 'https://other.example']) {
     const headers = { 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) };
-    assert.equal((await f.request('/api/profiles', 'POST', details, { headers })).status, 403);
+    assert.equal((await f.request('/api/profiles', 'POST', { ...details, password }, undefined, { headers })).status, 403);
   }
-  assert.equal((await f.request('/api/profiles', 'POST', details, { headers: { Origin: f.config.publicBaseUrl, 'Content-Type': 'text/plain' } })).status, 415);
+  assert.equal((await f.request('/api/profiles', 'POST', details, undefined, { headers: { Origin: f.config.publicBaseUrl, 'Content-Type': 'text/plain' } })).status, 415);
   assert.equal((await f.request('/api/profiles', 'POST', { ...details, language: 'x'.repeat(20000) })).status, 413);
-  assert.equal((await f.request('/api/profiles', 'POST', details, { body: '{' })).status, 400);
+  assert.equal((await f.request('/api/profiles', 'POST', details, undefined, { body: '{' })).status, 400);
   assert.equal((await f.request('/api/profiles', 'POST', [])).status, 400);
+  assert.equal((await f.request('/api/profiles', 'POST', { ...details, password: 'short' })).status, 400);
   let last;
   for (let i = 0; i < 10; i++) last = await f.request('/api/profiles', 'POST', {});
   assert.equal(last.status, 429);
@@ -125,25 +264,135 @@ test('cross-origin submissions, malformed bodies and excessive requests are reje
   assert.equal(f.verified.length, 0);
 });
 
-test('failed account verification neither saves a profile nor exposes upstream secrets', async t => {
+test('an authenticated session cannot authorize a cross-origin change', async t => {
+  const f = await fixture(t);
+  const { profile, cookie } = await f.create();
+  for (const Origin of [undefined, 'https://other.example']) {
+    const headers = { 'Content-Type': 'application/json', Cookie: cookie, ...(Origin ? { Origin } : {}) };
+    const response = await f.request('/api/profiles', 'PATCH', { uuid: profile.uuid, revision: profile.revision, language: 'French' }, cookie, { headers });
+    assert.equal(response.status, 403);
+  }
+  assert.equal((await (await f.session(cookie)).json()).settings.language, '');
+});
+
+test('password guessing is limited per configuration and client without blocking unrelated profiles', async t => {
+  const f = await fixture(t);
+  const a = await f.create(), b = await f.create();
+  for (let i = 0; i < 5; i++) assert.equal((await f.request('/api/login', 'POST', { uuid: a.profile.uuid, password: 'wrong-password' })).status, 401);
+  const blocked = await f.request('/api/login', 'POST', { uuid: a.profile.uuid, password });
+  assert.equal(blocked.status, 429);
+  assert.ok(blocked.headers.get('retry-after'));
+  assert.equal((await f.request('/api/login', 'POST', { uuid: b.profile.uuid, password })).status, 200);
+});
+
+test('failed account verification does not create access or expose upstream secrets', async t => {
   const f = await fixture(t, { verifyProfile: async () => { throw new Error('UPSTREAM_SECRET'); } });
-  const res = await f.request('/api/profiles', 'POST', details);
+  const res = await f.request('/api/profiles', 'POST', { ...details, password });
   assert.equal(res.status, 500);
+  assert.equal(res.headers.get('set-cookie'), null);
   assert.ok(!(await res.text()).includes('UPSTREAM_SECRET'));
   assert.deepEqual(f.logs, ['[addon] INTERNAL_ERROR']);
 });
 
-test('revoking a profile during resolution prevents an in-flight playback redirect', async t => {
+for (const mutation of ['save', 'rotate', 'delete']) {
+  test(`${mutation} during playback resolution prevents a stale in-flight redirect`, async t => {
+    let release, started;
+    const begun = new Promise(resolve => { started = resolve; });
+    const pending = new Promise(resolve => { release = resolve; });
+    const f = await fixture(t, { addonFactory: () => ({ manifest, play: async () => { started(); await pending; return 'https://cdn.example/movie.mkv'; } }) });
+    const { profile, cookie } = await f.create();
+    const playback = f.request(`/${tokenOf(profile)}/play/alldebrid/10`);
+    await begun;
+    try {
+      const body = { uuid: profile.uuid, revision: profile.revision, currentPassword: password, language: 'French' };
+      const changed = mutation === 'save'
+        ? await f.request('/api/profiles', 'PATCH', body, cookie)
+        : mutation === 'rotate'
+          ? await f.request('/api/profiles/rotate', 'POST', body, cookie)
+          : await f.request('/api/profiles', 'DELETE', body, cookie);
+      assert.equal(changed.status, 200, await changed.clone().text());
+    } finally { release(); }
+    const result = await playback;
+    assert.equal(result.status, mutation === 'save' ? 409 : 404);
+    assert.equal(result.headers.get('location'), null);
+  });
+}
+
+
+test('logout during an awaited account check prevents a pending settings commit', async t => {
   let release, started;
   const begun = new Promise(resolve => { started = resolve; });
   const pending = new Promise(resolve => { release = resolve; });
-  const f = await fixture(t, { addonFactory: () => ({ manifest, play: async () => { started(); await pending; return 'https://cdn.example/movie.mkv'; } }) });
-  const profile = await f.create(details);
-  const playback = f.request(`/${tokenOf(profile)}/play/alldebrid/10`);
+  const f = await fixture(t, { verifyProfile: async settings => {
+    if (settings.language === 'French') { started(); await pending; }
+  } });
+  const { profile, cookie } = await f.create();
+  const saving = f.request('/api/profiles', 'PATCH', { uuid: profile.uuid, revision: profile.revision, language: 'French' }, cookie);
   await begun;
-  await f.request('/api/profiles', 'DELETE', { managementToken: managementOf(profile) });
-  release();
-  const result = await playback;
-  assert.equal(result.status, 404);
-  assert.equal(result.headers.get('location'), null);
+  try { assert.equal((await f.request('/api/logout', 'POST', {}, cookie)).status, 200); }
+  finally { release(); }
+  assert.equal((await saving).status, 401);
+  const login = await f.request('/api/login', 'POST', { uuid: profile.uuid, password });
+  assert.equal(login.status, 200);
+  const unchanged = await login.json();
+  assert.equal(unchanged.settings.language, '');
+  assert.equal(unchanged.revision, profile.revision);
+  assert.equal(unchanged.manifestUrl, profile.manifestUrl);
+});
+
+test('claiming an original management link retains installation access and permanently replaces legacy authentication', async t => {
+  const installToken = randomBytes(32).toString('base64url');
+  const managementToken = randomBytes(32).toString('base64url');
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const uuid = randomUUID();
+  const f = await fixture(t, config => {
+    const store = new ProfileStore(config);
+    const id = digest(installToken), now = Date.now();
+    store.db.prepare(`INSERT INTO profiles
+      (id, management_hash, encrypted, created_at, updated_at, uuid, password_hash)
+      VALUES (?, ?, ?, ?, ?, ?, NULL)`)
+      .run(id, digest(managementToken), store.encrypt({ settings: details, installToken }, id), now, now, uuid);
+    return { store };
+  });
+  const expectedManifest = `${f.origin}/${installToken}/manifest.json`;
+  const original = await f.request('/api/profiles/read', 'POST', { managementToken });
+  assert.equal(original.status, 200);
+  assert.equal(original.headers.get('set-cookie'), null);
+  const legacy = await original.json();
+  assertPrivate(legacy);
+  assert.equal(legacy.legacy, true);
+  assert.equal(legacy.uuid, uuid);
+  assert.equal(legacy.manifestUrl, expectedManifest);
+  assert.equal((await f.request('/api/profiles', 'PATCH', { uuid, revision: legacy.revision, managementToken, language: 'French' })).status, 401);
+  const claimed = await f.request('/api/profiles/claim', 'POST', { managementToken, password, remember: true });
+  assert.equal(claimed.status, 200, await claimed.clone().text());
+  const profile = await claimed.json(), cookie = cookieOf(claimed);
+  assertPrivate(profile);
+  assert.equal(profile.legacy, false);
+  assert.equal(profile.uuid, uuid);
+  assert.equal(profile.manifestUrl, expectedManifest);
+  assert.ok(cookie);
+  assert.equal((await f.session(cookie, uuid)).status, 200);
+  assert.equal((await f.request(`/${installToken}/manifest.json`)).status, 200);
+  assert.equal((await f.request('/api/profiles/read', 'POST', { managementToken })).status, 404);
+  assert.equal((await f.request('/api/profiles/claim', 'POST', { managementToken, password: nextPassword })).status, 404);
+  const login = await f.request('/api/login', 'POST', { uuid, password });
+  assert.equal(login.status, 200);
+  assert.equal((await login.json()).manifestUrl, expectedManifest);
+});
+
+test('signing in with an existing browser cookie replaces that session, including when switching profiles', async t => {
+  const f = await fixture(t);
+  const a = await f.create(), b = await f.create();
+  const response = await f.request('/api/login', 'POST', { uuid: b.profile.uuid, password }, a.cookie);
+  assert.equal(response.status, 200);
+  const replacementCookie = cookieOf(response);
+  assert.ok(replacementCookie);
+  assert.notEqual(replacementCookie, a.cookie);
+  assert.equal((await f.session(a.cookie)).status, 401);
+  assert.equal((await f.session(replacementCookie, b.profile.uuid)).status, 200);
+  assert.equal((await f.session(replacementCookie, a.profile.uuid)).status, 401);
+  // Signing out the previous browser session does not revoke a separate browser's session.
+  assert.equal((await f.session(b.cookie, b.profile.uuid)).status, 200);
+  assert.equal((await f.request(`/${tokenOf(a.profile)}/manifest.json`)).status, 200);
 });

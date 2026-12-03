@@ -16,11 +16,11 @@ Supported services: **AllDebrid, Real-Debrid, Debrid-Link, and Premiumize**. One
 
 1. Open `https://your-addon.example/configure` (the root URL opens the same page).
 2. Enter their Elysium API key, choose a debrid provider, enter its API key, and optionally set an audio-language filter and maximum stream count.
-3. Click **Create my install link**. The server checks both accounts using read-only API calls and saves an encrypted configuration.
-4. Click **Install in Stremio**, or copy the generated HTTPS manifest URL into their player.
-5. Save the separate **management link** to edit or delete the configuration later.
+3. Choose and confirm a **12–128 character password** for editing, then click **Create my install link**. The server checks both accounts using read-only API calls and saves an encrypted configuration.
+4. Save the generated **configuration UUID and password** together in a password manager. Optionally select **Remember this browser** when creating the configuration or signing in.
+5. Click **Install in Stremio**, or copy the generated HTTPS manifest URL into their player.
 
-The manifest is fetched from a URL, not downloaded as a file. It looks like `https://your-addon.example/<random-install-token>/manifest.json`; API keys are never encoded in it. The public `/manifest.json` advertises that configuration is required.
+The manifest is fetched from a URL, not downloaded as a file. It looks like `https://your-addon.example/<random-install-token>/manifest.json`; neither API keys nor the editing password are encoded in it. The UUID identifies the configuration but is not a streaming credential. The independent random token in the installation URL grants streaming access. The public `/manifest.json` advertises that configuration is required.
 
 | Client | Installation |
 | --- | --- |
@@ -30,7 +30,25 @@ The manifest is fetched from a URL, not downloaded as a file. It looks like `htt
 
 This add-on provides streams for IMDb movie and episode IDs, not its own catalog. AIOStreams and client compatibility still need the live checks above. A hosted AIOStreams instance receives the private manifest token and can use it to request streams; use an instance you trust.
 
-The management link is separate from the install link. Keys stay hidden when reopening settings; leaving them blank retains them. Changing providers requires a new provider key. **Every save renews the installation URL and revokes the old one: reinstall the new URL in your player.** The management URL stays the same. Deleting the configuration revokes both links. Already-issued provider media URLs may remain usable until the provider expires them.
+## Edit an installed configuration
+
+Click **Configure** beside the installed add-on in your player. The add-on opens its editor with the UUID already filled in and asks for the editing password, unless that browser has an active session. If the player does not expose Configure, replace `/manifest.json` at the end of the installation URL with `/configure`. You can also open the main configuration page, choose sign in, and enter the UUID and password manually.
+
+Keys stay hidden when reopening settings; leaving them blank retains them. Changing providers requires a new provider key. **Saving settings keeps the installation URL unchanged**, so ordinary changes do not require reinstalling. The server invalidates the affected profile caches; refresh the player's stream list to see new results. A player may need to refresh or reinstall to update cached manifest details such as the provider name.
+
+The editor also provides these separate actions, each requiring the current password:
+
+| Action | Result |
+| --- | --- |
+| **Regenerate installation link** | Revokes the old streaming link and returns a new one. Reinstall this new URL in every player. The UUID and editing password stay the same. |
+| **Change password** | Keeps the installation URL, invalidates all previous browser sessions, and signs the current browser in again. |
+| **Delete configuration** | Revokes streaming access and all browser sessions, and removes the saved configuration. |
+
+Already-issued provider media URLs may remain usable until the provider expires them. Regenerating a link or deleting a configuration cannot revoke a media URL already issued by the debrid service.
+
+Without **Remember this browser**, the session cookie lasts for the browser session and the server expires it after at most eight hours. A remembered session lasts at most 30 days from sign-in; use it only on a trusted device. Signing out revokes the current session. At most ten browser sessions are retained per configuration, so signing in on more devices eventually signs out the oldest sessions.
+
+There is no email account or password-reset service. You can recover the UUID from the installed add-on's Configure link, but **a forgotten editing password requires a new configuration**. If you also need to disable the inaccessible old setup, revoke its dedicated Elysium/debrid API keys with those services.
 
 ## Run locally
 
@@ -43,7 +61,7 @@ npm start
 
 Open `http://localhost:7000/configure`. `npm run init` creates a private `.env` with a random encryption key and refuses to overwrite an existing file. There is no `npm install` step because the project has no package dependencies. For Docker-only machines without Node, copy `.env.example` to `.env` and generate a key with `openssl rand -hex 32`.
 
-Use API keys/tokens, not account passwords. Generate a dedicated Elysium key in [Account settings → Clés API](https://elysium-les5zamis.com/account/settings). AllDebrid keys are managed at [alldebrid.com/apikeys](https://alldebrid.com/apikeys/); use the API key/token provided by your selected provider. Expiring OAuth access tokens must be refreshed externally and replaced through the management page; this service does not provide OAuth sign-in or automatic refresh.
+For the Elysium and debrid fields, use API keys/tokens, not those services' account passwords. The editing password is a separate password that you choose for this add-on. Generate a dedicated Elysium key in [Account settings → Clés API](https://elysium-les5zamis.com/account/settings). AllDebrid keys are managed at [alldebrid.com/apikeys](https://alldebrid.com/apikeys/); use the API key/token provided by your selected provider. Expiring OAuth access tokens must be refreshed externally and replaced through the editor; this service does not provide OAuth sign-in or automatic refresh.
 
 ## Host the website
 
@@ -67,7 +85,13 @@ Point the domain at the host and permit ports 80/443. Do not enable Caddy access
 
 Docker binds Node to host loopback, runs as a non-root user with a read-only root filesystem, and stores the encrypted database in the named `addon_data` volume at `/app/data`. With plain Node, `DATA_DIR` defaults to `./data`. Persist the **entire data directory** and keep the encryption key in the host’s secret/environment storage. To make a filesystem backup, stop the application first, copy the data/volume, and then restart; back up the encryption key separately. Restore both together. Changing or losing the key makes existing profiles unreadable; startup fails if the key does not match the database. `docker compose down -v` deletes the profiles volume and must not be used for normal upgrades.
 
-For updates, pull the repository and run `docker compose up --build -d`; retain `.env` and the volume. The configuration website is publicly reachable, while every saved profile requires its unguessable links. There is no visitor login, email recovery, or billing system. A lost management link cannot be recovered through the UI; create a new profile and revoke obsolete dedicated upstream API keys if necessary.
+For updates, pull the repository and run `docker compose up --build -d`; retain `.env` and the volume. Back up the database and encryption key before upgrading. The configuration website is publicly reachable. Each saved configuration has UUID/password sign-in for editing and an independent private installation URL for streaming. There is no email recovery or billing system.
+
+### Upgrade existing v0.3 profiles
+
+Startup automatically adds persistent UUIDs and the password/session schema to existing databases without changing their installation tokens. Preserve the same `CONFIG_ENCRYPTION_KEY` and data directory throughout the upgrade. Existing installed add-ons continue to work.
+
+Open the **original management link once**, choose a new editing password, and save the displayed UUID. This claims the configuration for UUID/password sign-in and permanently disables its old management link. The existing installation URL stays valid; no reinstall is required. Before claiming, the old link can only load the configuration for this upgrade, not edit or delete it through the old management API. The installed Configure link can identify an unclaimed profile, but only its original management link authorizes setting the first password. If that link is lost, create a new configuration.
 
 Account checks and link resolution originate from your server. AllDebrid may require an email confirmation (`AUTH_BLOCKED`) or reject datacenter/server IPs (`NO_SERVER`); other providers have their own network, host and traffic restrictions. The player normally downloads directly from the provider after a redirect, so the server and player can have different IP addresses. Verify that this workflow is permitted and works for your selected service/network. The add-on does not proxy video traffic or automatically enable paid remote traffic.
 
@@ -83,15 +107,17 @@ Account checks and link resolution originate from your server. AllDebrid may req
 | `HOST`, `PORT` | Listening interface and port | `0.0.0.0`, `7000` |
 | `TRUST_PROXY_HOPS` | Number of trusted reverse proxies, from 0 to 5 | `0` |
 
-Profile creation is limited to 10 attempts per IP per 10 minutes; management requests to 60 per 10 minutes; add-on requests to 240 per minute. At most 20 account-verification operations run concurrently. Without correct trusted-proxy settings, users behind a proxy share its rate limit. Configure additional hosting-level limits as needed for your audience.
+Profile creation is limited to 10 attempts per IP per 10 minutes; management requests to 60 per 10 minutes; add-on requests to 240 per minute. Sign-in and current-password checks share a limit of 30 attempts per IP per 15 minutes. A separate UUID/IP limit allows five failed password attempts in that window and resets after successful verification. At most four scrypt operations run concurrently (about 128 MiB of working memory in total), alongside a limit of 20 upstream account-verification operations. Without correct trusted-proxy settings, users behind a proxy share its rate limit. Configure additional hosting-level limits as needed for your audience.
 
 ## Privacy and account separation
 
-API keys and saved install tokens are encrypted at rest using AES-256-GCM. Database lookup identifiers and management tokens are stored as SHA-256 hashes. The management token stays in the URL fragment and is sent only in JSON request bodies, never a request path. The page uses local assets, no analytics or third-party scripts, a restrictive content security policy, and a no-referrer policy.
+API keys and saved install tokens are encrypted at rest using AES-256-GCM. Installation-token lookup identifiers, browser session tokens and legacy management tokens are stored as SHA-256 hashes. Editing passwords are stored as salted scrypt hashes (`N=32768`, `r=8`, `p=1`, a random 16-byte salt), never as plaintext or as part of the installation URL. A UUID alone cannot load private settings or authorize a change.
 
-Encryption protects stored data, but the running server must decrypt keys to contact providers. **Users must trust the instance operator and hosting platform.** HTTPS protects submitted keys in transit. Both private links grant access: the installation link authorizes stream requests through that user’s accounts; the management link can change settings, retrieve the installation link, or delete the profile. Do not share either publicly. The raw API keys are never returned by the profile API.
+The browser receives an `HttpOnly`, `SameSite=Strict` session cookie. HTTPS adds `Secure` and the `__Host-` cookie prefix. Profile API calls require same-origin JSON requests; the page does not store passwords or API keys in local storage. Legacy management tokens remain in the URL fragment and travel only in the upgrade API's JSON bodies. The page uses local assets, no analytics or third-party scripts, a restrictive content security policy, and a no-referrer policy.
 
-Each profile has its own Elysium client, provider client and caches. No user’s authenticated releases, pending provider jobs, or resolved media URLs are shared with another profile. The server checks profile validity on every authenticated request, including requests using a cached add-on. Revocation is checked again after playback resolution. Application logs contain sanitized error codes only. `.env`, keys, databases and local data are excluded from Git; Docker copies only application files.
+Encryption protects stored data, but the running server must decrypt keys to contact providers. **Users must trust the instance operator and hosting platform.** HTTPS protects submitted credentials in transit. Keep the installation URL private: anyone with it can request streams through that user's accounts, though it does not authorize editing. Keep the editing password private too: an authenticated editor can change settings, retrieve or regenerate the installation link, or delete the profile. Raw API keys and password hashes are never returned by the profile API.
+
+Each profile has its own Elysium client, provider client and caches. No user's authenticated releases, pending provider jobs, or resolved media URLs are shared with another profile. Saved changes increment a revision and invalidate the affected cached add-on. The server checks profile validity on every authenticated request and checks the revision again after stream lookup or playback resolution, so an in-flight request using an obsolete or revoked profile cannot return its result. Concurrent stale edits are rejected instead of overwriting newer settings. Application logs contain sanitized error codes only. `.env`, keys, databases and local data are excluded from Git; Docker copies only application files.
 
 ## Playback workflow
 
@@ -118,7 +144,7 @@ Elysium’s download endpoint increments `downloads_count` and records an activi
 npm run check
 ```
 
-The offline tests cover provider contracts, matching, pagination, delayed jobs, redirects, separate-account caches, encrypted persistence, link renewal/revocation, in-flight revocation, origin checks, request limits, and legacy mode. GitHub Actions runs the same checks without account secrets. These tests use mock providers and do not replace the live checklist above.
+The offline tests cover provider contracts, matching, pagination, delayed jobs, redirects, separate-account caches, encrypted persistence, password hashing, scoped sessions and expiry, stable-URL edits, explicit link regeneration, in-flight changes/revocation, origin checks, request limits, legacy profile migration, and single-account mode. GitHub Actions runs the same checks without account secrets. These tests use mock providers and do not replace the live checklist above.
 
 For a saved profile, put its private URL in `SMOKE_MANIFEST_URL` in your local `.env`, start/reach the server, then:
 

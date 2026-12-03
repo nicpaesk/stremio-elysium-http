@@ -6,6 +6,7 @@ import { AddonError, publicError } from './errors.js';
 import { Elysium } from './elysium.js';
 import { createProvider } from './providers/index.js';
 import { ProfileStore, validateProfile, publicProfile } from './profiles.js';
+import { hashPassword, verifyPassword, validatePassword } from './passwords.js';
 import { RateLimit, clientAddress } from './limits.js';
 
 const assets = new Map([
@@ -14,6 +15,9 @@ const assets = new Map([
   ['/assets/configure.css', ['configure.css', 'text/css; charset=utf-8']],
   ['/assets/configure.js', ['configure.js', 'text/javascript; charset=utf-8']],
 ]);
+const unauthorized = () => new AddonError('UNAUTHORIZED', 'Sign in with the configuration UUID and password.', 401);
+const changed = () => new AddonError('PROFILE_CHANGED', 'This configuration changed. Reload it and try again.', 409);
+const uuidPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
 function readBody(req) {
   if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) throw new AddonError('CONTENT_TYPE', 'Send JSON configuration data.', 415);
@@ -35,6 +39,14 @@ function readBody(req) {
     req.on('error', () => reject(new AddonError('REQUEST_FAILED', 'The request could not be read.', 400)));
   });
 }
+function rememberChoice(body) {
+  if (body.remember !== undefined && typeof body.remember !== 'boolean') throw new AddonError('INVALID_CONFIG', 'Choose whether to remember this browser.', 400);
+  return body.remember === true;
+}
+function expectedRevision(body) {
+  if (!Number.isSafeInteger(body.revision) || body.revision < 1) throw changed();
+  return body.revision;
+}
 
 export function createHostedServer(config, options = {}) {
   const { logger = console, addonFactory = createAddon } = options;
@@ -44,8 +56,11 @@ export function createHostedServer(config, options = {}) {
     await createProvider(settings).checkAccount();
   });
   const cache = new Cache(30 * 60 * 1000, 100);
+  const cacheKey = profile => `${profile.uuid}:${profile.revision}`;
   const createLimit = new RateLimit(10, 10 * 60 * 1000);
   const manageLimit = new RateLimit(60, 10 * 60 * 1000);
+  const loginLimit = new RateLimit(30, 15 * 60 * 1000);
+  const identityLimit = new RateLimit(5, 15 * 60 * 1000);
   const requestLimit = new RateLimit(240, 60 * 1000);
   const loadedAssets = new Map([...assets].map(([route, [file, type]]) => [route, { type, body: readFileSync(new URL(`../public/${file}`, import.meta.url)) }]));
   let verifying = 0;
@@ -56,10 +71,55 @@ export function createHostedServer(config, options = {}) {
   }
   function links(profile) {
     const manifestUrl = `${config.publicBaseUrl}/${profile.installToken}/manifest.json`;
-    return { manifestUrl, installUrl: manifestUrl.replace(/^https?:\/\//, 'stremio://'),
-      ...(profile.managementToken ? { managementUrl: `${config.publicBaseUrl}/configure#manage=${profile.managementToken}` } : {}),
-      settings: publicProfile(profile.settings) };
+    return { uuid: profile.uuid, revision: profile.revision, legacy: !profile.passwordHash,
+      manifestUrl, installUrl: manifestUrl.replace(/^https?:\/\//, 'stremio://'),
+      configureUrl: `${config.publicBaseUrl}/${profile.installToken}/configure`, settings: publicProfile(profile.settings) };
   }
+  const cookieName = () => config.publicBaseUrl.startsWith('https:') ? '__Host-elysium_session' : 'elysium_session';
+  function cookieToken(req) {
+    const name = cookieName() + '=';
+    const values = (req.headers.cookie || '').split(';').map(value => value.trim()).filter(value => value.startsWith(name));
+    return values.length === 1 ? values[0].slice(name.length) : undefined;
+  }
+  function setCookie(res, session) {
+    const secure = config.publicBaseUrl.startsWith('https:');
+    const fields = [`${cookieName()}=${session?.token || ''}`, 'Path=/', 'HttpOnly', 'SameSite=Strict'];
+    if (secure) fields.push('Secure');
+    if (!session) fields.push('Max-Age=0');
+    else if (session.remember) fields.push(`Max-Age=${Math.max(0, Math.floor((session.expiresAt - Date.now()) / 1000))}`);
+    res.setHeader('Set-Cookie', fields.join('; '));
+  }
+  function signIn(req, res, profile, remember) {
+    const session = store.issueSession(profile.uuid, profile.authVersion, { remember });
+    store.revokeSession(cookieToken(req));
+    setCookie(res, session);
+    return links(profile);
+  }
+  function authenticate(req, body, optionalUuid = false) {
+    const profile = store.getBySession(cookieToken(req));
+    if ((!optionalUuid || body.uuid !== undefined) && (typeof body.uuid !== 'string' || body.uuid.toLowerCase() !== profile.uuid)) throw unauthorized();
+    return profile;
+  }
+  function passwordAttempt(address, uuid) {
+    loginLimit.take(address);
+    const key = `${address}/${typeof uuid === 'string' && uuidPattern.test(uuid) ? uuid.toLowerCase() : 'invalid'}`;
+    identityLimit.take(key);
+    return key;
+  }
+  async function currentPassword(req, body, profile, address) {
+    const key = passwordAttempt(address, profile.uuid);
+    if (!await verifyPassword(body.currentPassword, profile.passwordHash)) throw unauthorized();
+    // A concurrent password change or logout must invalidate this pending action.
+    const fresh = authenticate(req, body);
+    if (fresh.authVersion !== profile.authVersion) throw unauthorized();
+    identityLimit.reset(key);
+    return fresh;
+  }
+  function stillCurrent(profile, installToken) {
+    const current = store.getByInstall(installToken);
+    if (current.revision !== profile.revision) throw changed();
+  }
+
   const server = http.createServer({ requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 16384 }, async (req, res) => {
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -82,7 +142,7 @@ export function createHostedServer(config, options = {}) {
       if (req.method === 'GET' && url.pathname === '/api/site') return send(200, { mode: 'multi' });
       if (isApi) {
         if (!['POST', 'PATCH', 'DELETE'].includes(req.method)) return send(405, { error: { message: 'Method not allowed.' } });
-        // JSON + exact browser Origin prevents cross-site form submission and DNS rebinding.
+        // Cookies are scoped to this site. Exact Origin + JSON prevent cross-site writes.
         if (req.headers.origin !== config.publicBaseUrl) throw new AddonError('ORIGIN_DENIED', 'Open the configuration page at the configured public address.', 403);
         const address = clientAddress(req, config.trustedProxyHops);
         manageLimit.take(address);
@@ -90,24 +150,80 @@ export function createHostedServer(config, options = {}) {
         const body = await readBody(req);
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AddonError('INVALID_CONFIG', 'Enter configuration details.', 400);
         if (url.pathname === '/api/profiles' && req.method === 'POST') {
-          const settings = validateProfile(body);
+          const settings = validateProfile(body), remember = rememberChoice(body);
+          validatePassword(body.password);
+          const passwordHash = await hashPassword(body.password);
           await check(settings);
-          return send(201, links(store.create(settings)));
+          const profile = store.create(settings, passwordHash);
+          return send(201, signIn(req, res, profile, remember));
+        }
+        if (url.pathname === '/api/login' && req.method === 'POST') {
+          const key = passwordAttempt(address, body.uuid), remember = rememberChoice(body);
+          let profile;
+          try { profile = store.getByUuid(typeof body.uuid === 'string' ? body.uuid.toLowerCase() : ''); }
+          catch (error) { if (error.code !== 'PROFILE_NOT_FOUND') throw error; }
+          const valid = await verifyPassword(body.password, profile?.passwordHash);
+          if (!valid || !profile?.passwordHash) throw unauthorized();
+          const fresh = store.getByUuid(profile.uuid);
+          if (fresh.authVersion !== profile.authVersion) throw unauthorized();
+          identityLimit.reset(key);
+          return send(200, signIn(req, res, fresh, remember));
+        }
+        if (url.pathname === '/api/session' && req.method === 'POST') {
+          return send(200, links(authenticate(req, body, true)));
+        }
+        if (url.pathname === '/api/logout' && req.method === 'POST') {
+          store.revokeSession(cookieToken(req));
+          setCookie(res, null);
+          return send(200, { signedOut: true });
         }
         if (url.pathname === '/api/profiles/read' && req.method === 'POST') {
-          const profile = store.getByManagement(body.managementToken);
-          return send(200, links(profile));
+          // Legacy links work only to inspect a profile and claim it with a password.
+          return send(200, links(store.getByManagement(body.managementToken)));
+        }
+        if (url.pathname === '/api/profiles/claim' && req.method === 'POST') {
+          const remember = rememberChoice(body);
+          validatePassword(body.password);
+          const previous = store.getByManagement(body.managementToken);
+          passwordAttempt(address, previous.uuid);
+          const passwordHash = await hashPassword(body.password);
+          const profile = store.claim(body.managementToken, previous.revision, passwordHash);
+          cache.delete(cacheKey(previous));
+          return send(200, signIn(req, res, profile, remember));
         }
         if (url.pathname === '/api/profiles' && req.method === 'PATCH') {
-          const previous = store.getByManagement(body.managementToken);
+          const previous = authenticate(req, body), revision = expectedRevision(body);
+          if (previous.revision !== revision) throw changed();
           const settings = validateProfile(body, previous.settings);
           await check(settings);
-          const profile = store.update(body.managementToken, previous.id, settings);
-          cache.delete(previous.id);
+          authenticate(req, body);
+          const profile = store.update(previous.uuid, revision, settings);
+          cache.delete(cacheKey(previous));
           return send(200, links(profile));
         }
+        if (url.pathname === '/api/profiles/rotate' && req.method === 'POST') {
+          const previous = authenticate(req, body), revision = expectedRevision(body);
+          await currentPassword(req, body, previous, address);
+          const profile = store.rotate(previous.uuid, revision);
+          cache.delete(cacheKey(previous));
+          return send(200, links(profile));
+        }
+        if (url.pathname === '/api/profiles/password' && req.method === 'POST') {
+          const previous = authenticate(req, body), remember = rememberChoice(body);
+          validatePassword(body.newPassword);
+          await currentPassword(req, body, previous, address);
+          const passwordHash = await hashPassword(body.newPassword);
+          authenticate(req, body);
+          const profile = store.changePassword(previous.uuid, previous.authVersion, passwordHash);
+          cache.delete(cacheKey(previous));
+          return send(200, signIn(req, res, profile, remember));
+        }
         if (url.pathname === '/api/profiles' && req.method === 'DELETE') {
-          cache.delete(store.remove(body.managementToken));
+          const previous = authenticate(req, body), revision = expectedRevision(body);
+          await currentPassword(req, body, previous, address);
+          store.remove(previous.uuid, revision);
+          cache.delete(cacheKey(previous));
+          setCookie(res, null);
           return send(200, { deleted: true });
         }
         return send(404, { error: { message: 'Not found.' } });
@@ -125,32 +241,39 @@ export function createHostedServer(config, options = {}) {
       }
       const parts = url.pathname.split('/').slice(1).map(decodeURIComponent);
       const installToken = parts.shift();
-      // Check the route before touching the database or instantiating an add-on.
       const manifestRoute = parts.length === 1 && parts[0] === 'manifest.json';
+      const configureRoute = parts.length === 1 && parts[0] === 'configure';
       const streamRoute = parts.length === 3 && parts[0] === 'stream' && parts[2].endsWith('.json');
       const playRoute = parts.length === 3 && parts[0] === 'play' && /^[1-9]\d{0,14}$/.test(parts[2]);
-      if (!manifestRoute && !streamRoute && !playRoute) return send(404, { error: 'Not found' });
+      if (!manifestRoute && !configureRoute && !streamRoute && !playRoute) return send(404, { error: 'Not found' });
       requestLimit.take(clientAddress(req, config.trustedProxyHops));
       const profile = store.getByInstall(installToken);
-      let addon = cache.get(profile.id);
+      if (configureRoute) {
+        res.writeHead(302, { Location: `${config.publicBaseUrl}/configure#profile=${profile.uuid}${profile.passwordHash ? '' : '&legacy=1'}` });
+        return res.end();
+      }
+      let addon = cache.get(cacheKey(profile));
       if (!addon) {
         addon = addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl, addonToken: installToken });
-        cache.set(profile.id, addon);
+        cache.set(cacheKey(profile), addon);
       }
-      if (manifestRoute) return send(200, { ...addon.manifest, behaviorHints: { ...addon.manifest.behaviorHints, configurable: false, configurationRequired: false } });
-      if (streamRoute) return send(200, req.method === 'HEAD' ? {} : await addon.streams(parts[1], parts[2].slice(0, -5)));
+      if (manifestRoute) return send(200, { ...addon.manifest, behaviorHints: { ...addon.manifest.behaviorHints, configurable: true, configurationRequired: false } });
+      if (streamRoute) {
+        const result = req.method === 'HEAD' ? {} : await addon.streams(parts[1], parts[2].slice(0, -5));
+        stillCurrent(profile, installToken);
+        return send(200, result);
+      }
       if (parts[1] !== profile.settings.debridProvider) throw new AddonError('PROVIDER_CHANGED', 'Refresh the stream list for the configured provider.', 404);
       if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
       const location = await addon.play(parts[2], parts[1]);
-      // A revoked profile cannot issue a new redirect after an in-flight resolve.
-      store.getByInstall(installToken);
+      stillCurrent(profile, installToken);
       res.writeHead(302, { Location: location });
       return res.end();
     } catch (error) {
       if (error instanceof URIError) return send(400, { error: { code: 'INVALID_URL', message: 'Malformed URL.' } });
       const safe = publicError(error);
       if (safe.status >= 500) logger.error(`[addon] ${safe.code}`);
-      if ([429, 503].includes(safe.status)) res.setHeader('Retry-After', safe.status === 429 ? '60' : '10');
+      if ([429, 503].includes(safe.status)) res.setHeader('Retry-After', safe.status === 429 ? '900' : '10');
       return send(safe.status, { streams: [], error: { code: safe.code, message: safe.message }, cacheMaxAge: 0 });
     }
   });

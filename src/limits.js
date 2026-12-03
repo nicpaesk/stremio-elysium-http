@@ -15,6 +15,7 @@ export class RateLimit {
     Object.assign(this, { limit, windowMs, now, maxKeys });
     this.entries = new Map();
   }
+  reset(key) { this.entries.delete(key); }
   take(key) {
     const now = this.now();
     let entry = this.entries.get(key);

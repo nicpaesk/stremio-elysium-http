@@ -22,6 +22,34 @@
     <div class="layout">
       <section class="setup-card" aria-labelledby="form-title">
         <div class="card-heading"><div><p class="eyebrow">Configuration</p><h2 id="form-title">Make it yours</h2></div><span class="badge" id="mode-badge">Personal setup</span></div>
+        <div class="account-nav" id="account-nav" aria-label="Configuration access"><button type="button" class="tab-button active" id="new-setup-button">New setup</button><button type="button" class="tab-button" id="show-login-button">Sign in to edit</button></div>
+        <div class="signed-in-bar" id="signed-in-bar" hidden><span>Changes keep your installation link.</span><button type="button" class="text-button" id="logout-button">Sign out</button></div>
+        <form id="login-form" hidden>
+          <fieldset>
+            <legend>Open your saved setup</legend>
+            <p class="section-description">Enter your configuration UUID and password. You can also use Configure in your player to fill the UUID for you.</p>
+            <p class="legacy-notice" id="legacy-access-note" hidden>This setup still uses its original management link. Open that saved link once to set a password. Its installed add-on keeps working. If you lost the management link, create a new setup.</p>
+            <label for="login-uuid">Configuration UUID</label>
+            <input id="login-uuid" name="username" type="text" autocomplete="username" spellcheck="false" autocapitalize="none" maxlength="36" required placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+            <label for="login-password" class="spaced-label">Password</label>
+            <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+            <label class="checkbox-label" for="login-remember"><input id="login-remember" type="checkbox"><span>Remember this browser for up to 30 days</span></label>
+            <p class="field-help">Save your UUID and password in a password manager. There is no password-reset service.</p>
+          </fieldset>
+          <div class="form-footer"><button type="submit" class="primary wide-button" id="login-button">Sign in</button></div>
+        </form>
+        <form id="claim-form" hidden>
+          <fieldset>
+            <legend>Add a password to your setup</legend>
+            <p class="section-description">Your existing installation keeps working. Choose a password to replace your old management link and edit through Configure in your player.</p>
+            <label for="claim-uuid">Configuration UUID</label><input id="claim-uuid" name="username" type="text" autocomplete="username" readonly>
+            <label for="claim-password" class="spaced-label">Create a password</label><input id="claim-password" name="new-password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required aria-describedby="claim-password-help">
+            <p id="claim-password-help" class="field-help">Use 12–128 characters. Keep this password and your UUID in a password manager. The password is only for editing.</p>
+            <label for="claim-confirm" class="spaced-label">Confirm password</label><input id="claim-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
+            <label class="checkbox-label" for="claim-remember"><input id="claim-remember" type="checkbox"><span>Remember this browser for up to 30 days</span></label>
+          </fieldset>
+          <div class="form-footer"><button type="submit" class="primary wide-button" id="claim-button">Set password and continue</button><p class="field-help">This permanently disables the old management link.</p></div>
+        </form>
         <form id="configuration-form">
           <fieldset>
             <legend>Connect Elysium</legend>
@@ -50,29 +78,55 @@
               <div><label for="max-streams">Maximum stream options</label><input id="max-streams" name="maxStreams" type="number" min="1" max="100" value="30" required><p class="field-help">Between 1 and 100 per movie or episode.</p></div>
             </div>
           </fieldset>
+          <fieldset id="create-password-fields">
+            <legend>Protect your configuration</legend>
+            <p class="section-description">Choose a password for editing. Your player uses a separate private installation link.</p>
+            <label for="create-password">Create a password</label><input id="create-password" name="new-password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required aria-describedby="create-password-help">
+            <p id="create-password-help" class="field-help">Use 12–128 characters. We’ll give you a UUID to save with this password.</p>
+            <label for="create-confirm" class="spaced-label">Confirm password</label><input id="create-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
+            <label class="checkbox-label" for="create-remember"><input id="create-remember" type="checkbox"><span>Remember this browser for up to 30 days</span></label>
+          </fieldset>
           <div class="form-footer">
             <p class="privacy-note">Your keys are encrypted on this server. They won’t appear in your installation link. Only configure accounts you trust this instance to use.</p>
             <button type="submit" class="primary" id="save-button">Create my install link</button>
-            <p id="status" class="status" role="status" aria-live="polite"></p>
           </div>
         </form>
-        <div id="management-actions" class="management-actions" hidden><button type="button" class="danger-link" id="delete-button">Delete this configuration</button><span>Revokes this add-on’s installation links.</span></div>
+        <div class="status-area"><p id="status" class="status" role="status" aria-live="polite"></p><button type="button" class="secondary" id="reload-button" hidden>Reload saved configuration</button></div>
+        <div id="management-actions" class="management-actions" hidden>
+          <h3>Manage access</h3>
+          <p class="field-help">These actions require your current password. Your API keys stay hidden.</p>
+          <div class="access-buttons"><button type="button" class="secondary" id="rotate-button">Regenerate installation link</button><button type="button" class="secondary" id="password-button">Change password</button><button type="button" class="danger-link" id="delete-button">Delete configuration</button></div>
+        </div>
         <noscript><p class="notice">Enable JavaScript to configure and install this add-on.</p></noscript>
       </section>
       <aside class="install-panel" aria-labelledby="install-title">
         <div class="install-heading"><span class="small-mark" aria-hidden="true">E</span><p class="eyebrow">Ready for your player</p><h2 id="install-title">One link.<br>Your favourite apps.</h2><p>Your private link connects your player to this Elysium add-on.</p><div class="app-tags"><span>Stremio</span><span>Nuvio</span><span>AIOStreams</span></div></div>
-        <div id="before-install" class="install-body"><h3>From setup to streaming</h3><ol><li>Connect your two accounts.</li><li>Create and copy your private link.</li><li>Add it to your player’s add-ons.</li></ol><p class="field-help">We check both API keys before creating your link. Playback depends on your provider’s current 1Fichier availability.</p></div>
+        <div id="before-install" class="install-body"><h3>From setup to streaming</h3><ol><li>Connect your accounts and choose a password.</li><li>Save your UUID and install your private link.</li><li>Use Configure in your player to edit later.</li></ol><p class="field-help">We check both API keys before creating your link. Playback depends on your provider’s current 1Fichier availability.</p></div>
         <div id="install-result" class="install-body" hidden>
           <p class="success-label">Configuration saved</p><h3>Your add-on is ready to install</h3>
           <label for="manifest-url">Private manifest URL</label><textarea id="manifest-url" rows="3" readonly spellcheck="false"></textarea>
           <div class="result-buttons"><button type="button" id="copy-manifest" class="secondary">Copy manifest URL</button><a id="install-stremio" class="primary install-link" href="#">Install in Stremio</a></div>
           <p class="field-help">For Nuvio, add this URL in Add-ons. For AIOStreams, choose Custom addon and allow HTTP streams.</p>
-          <div class="management-box"><h3>Keep your management link</h3><p>Use this separate private link to change keys, update preferences, or delete your configuration. Anyone with it can manage this setup.</p><button type="button" id="copy-management" class="secondary">Copy management link</button></div>
-          <p class="field-help" id="reinstall-note">Keep both links private. Your installation link grants streaming access through your accounts.</p>
+          <div class="management-box"><h3>Save your UUID and password</h3><p>Store them together in your password manager. Open Configure in your player or sign in here to edit your setup.</p><label for="profile-uuid">Configuration UUID</label><input id="profile-uuid" name="username" type="text" autocomplete="username" readonly spellcheck="false"><button type="button" id="copy-uuid" class="secondary">Copy UUID</button><p>Your password is never included in the installation link. There is no password-reset service.</p></div>
+          <p class="field-help" id="reinstall-note">Keep your installation link private: it grants streaming access through your accounts. Saving preferences keeps this link.</p>
         </div>
       </aside>
     </div>
     <footer><span>Elysium HTTP · Independent add-on</span><span>AllDebrid · Real-Debrid · Debrid-Link · Premiumize</span></footer>
   </main>
+  <dialog id="access-dialog" aria-labelledby="action-title" aria-describedby="action-description">
+    <form id="action-form">
+      <h2 id="action-title"></h2><p class="section-description" id="action-description"></p>
+      <input id="action-uuid" name="username" type="text" autocomplete="username" class="visually-hidden" tabindex="-1" readonly aria-label="Configuration UUID">
+      <label for="action-password">Current password</label><input id="action-password" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+      <div id="new-password-fields" hidden>
+        <label for="new-password" class="spaced-label">New password</label><input id="new-password" name="new-password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required disabled>
+        <label for="new-confirm" class="spaced-label">Confirm new password</label><input id="new-confirm" type="password" autocomplete="new-password" minlength="12" maxlength="128" required disabled>
+        <label class="checkbox-label" for="action-remember"><input id="action-remember" type="checkbox"><span>Remember this browser for up to 30 days</span></label>
+      </div>
+      <p class="status" id="action-status" role="status" aria-live="polite"></p>
+      <div class="dialog-buttons"><button type="button" class="secondary" id="cancel-action">Cancel</button><button type="submit" class="primary" id="confirm-action">Confirm</button></div>
+    </form>
+  </dialog>
 </body>
 </html>

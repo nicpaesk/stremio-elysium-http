@@ -1,14 +1,22 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AddonError } from './errors.js';
 import { providerInfo } from './providers/index.js';
+import { isPasswordHash } from './passwords.js';
 
 const token = () => randomBytes(32).toString('base64url');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const validToken = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 const missing = () => new AddonError('PROFILE_NOT_FOUND', 'This private link is invalid or has been revoked.', 404);
+const changed = () => new AddonError('PROFILE_CHANGED', 'This configuration changed or was removed. Reload it and try again.', 409);
+const unauthorized = () => new AddonError('AUTH_REQUIRED', 'Sign in to your configuration again.', 401);
+const validUuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value);
+function requireHash(hash) {
+  if (!isPasswordHash(hash)) throw new AddonError('INVALID_PASSWORD_HASH', 'A valid password is required for this configuration.', 400);
+}
+
 
 export function validateProfile(input, previous) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new AddonError('INVALID_CONFIG', 'Enter your account details and preferences.', 400);
@@ -38,29 +46,55 @@ export function publicProfile(settings) {
 }
 
 export class ProfileStore {
-  constructor({ dataDir, encryptionKey, maxProfiles = 10000 }) {
+  constructor({ dataDir, encryptionKey, maxProfiles = 10000, now = Date.now }) {
     if (!/^[a-fA-F0-9]{64}$/.test(encryptionKey || '')) throw new Error('CONFIG_ENCRYPTION_KEY must be 64 hexadecimal characters.');
     this.key = Buffer.from(encryptionKey, 'hex');
     this.maxProfiles = maxProfiles;
+    this.now = now;
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     const path = join(dataDir, 'profiles.sqlite');
     this.db = new DatabaseSync(path);
-    chmodSync(path, 0o600);
     try {
-      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
-        CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS profiles (
-          id TEXT PRIMARY KEY, management_hash TEXT UNIQUE NOT NULL,
-          encrypted TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-        );`);
-      const check = this.db.prepare('SELECT value FROM metadata WHERE name = ?').get('key-check');
-      if (check) {
-        try { if (this.decrypt(check.value, 'key-check') !== 'elysium-profiles-v1') throw new Error(); }
-        catch { throw new Error('CONFIG_ENCRYPTION_KEY does not match the existing profile database. Restore the original key.'); }
-      } else {
-        this.db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)').run('key-check', this.encrypt('elysium-profiles-v1', 'key-check'));
-      }
-    } catch (error) { this.db.close(); throw error; }
+      chmodSync(path, 0o600);
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;');
+      this.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS profiles (
+            id TEXT PRIMARY KEY, management_hash TEXT UNIQUE NOT NULL,
+            encrypted TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+          );`);
+        const check = this.db.prepare('SELECT value FROM metadata WHERE name = ?').get('key-check');
+        if (check) {
+          try { if (this.decrypt(check.value, 'key-check') !== 'elysium-profiles-v1') throw new Error(); }
+          catch { throw new Error('CONFIG_ENCRYPTION_KEY does not match the existing profile database. Restore the original key.'); }
+        } else {
+          this.db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)').run('key-check', this.encrypt('elysium-profiles-v1', 'key-check'));
+        }
+        // Add fields in place so v0.3 install and management capabilities, and
+        // the AAD bound to their install hash, remain valid during migration.
+        const columns = new Set(this.db.prepare('PRAGMA table_info(profiles)').all().map(row => row.name));
+        for (const [name, type] of [
+          ['uuid', 'TEXT'], ['password_hash', 'TEXT'],
+          ['revision', 'INTEGER NOT NULL DEFAULT 1'], ['auth_version', 'INTEGER NOT NULL DEFAULT 1'],
+        ]) if (!columns.has(name)) this.db.exec(`ALTER TABLE profiles ADD COLUMN ${name} ${type}`);
+        const assign = this.db.prepare('UPDATE profiles SET uuid = ? WHERE id = ? AND uuid IS NULL');
+        for (const row of this.db.prepare('SELECT id FROM profiles WHERE uuid IS NULL').all()) assign.run(randomUUID(), row.id);
+        this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS profiles_uuid ON profiles(uuid);
+          CREATE TABLE IF NOT EXISTS profile_sessions (
+            token_hash TEXT PRIMARY KEY,
+            profile_uuid TEXT NOT NULL REFERENCES profiles(uuid) ON DELETE CASCADE,
+            auth_version INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS profile_sessions_owner ON profile_sessions(profile_uuid, created_at);
+          CREATE INDEX IF NOT EXISTS profile_sessions_expiry ON profile_sessions(expires_at);`);
+      });
+    } catch (error) { this.db.close(); this.key.fill(0); throw error; }
+  }
+  transaction(operation) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const result = operation(); this.db.exec('COMMIT'); return result; }
+    catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   encrypt(value, context) {
     const iv = randomBytes(12);
@@ -78,42 +112,121 @@ export class ProfileStore {
   }
   unpack(row) {
     if (!row) throw missing();
-    try { return { id: row.id, managementHash: row.management_hash, ...this.decrypt(row.encrypted, row.id) }; }
-    catch { throw new AddonError('PROFILE_UNAVAILABLE', 'This configuration could not be loaded. Contact the instance operator.', 503); }
+    try {
+      const { settings, installToken } = this.decrypt(row.encrypted, row.id);
+      return { id: row.id, uuid: row.uuid, revision: row.revision, authVersion: row.auth_version,
+        passwordHash: row.password_hash, settings, installToken };
+    } catch { throw new AddonError('PROFILE_UNAVAILABLE', 'This configuration could not be loaded. Contact the instance operator.', 503); }
   }
   getByInstall(installToken) {
     if (!validToken(installToken)) throw missing();
     return this.unpack(this.db.prepare('SELECT * FROM profiles WHERE id = ?').get(digest(installToken)));
   }
+  getByUuid(uuid) {
+    if (!validUuid(uuid)) throw missing();
+    return this.unpack(this.db.prepare('SELECT * FROM profiles WHERE uuid = ?').get(uuid.toLowerCase()));
+  }
   getByManagement(managementToken) {
     if (!validToken(managementToken)) throw missing();
-    return this.unpack(this.db.prepare('SELECT * FROM profiles WHERE management_hash = ?').get(digest(managementToken)));
+    return this.unpack(this.db.prepare('SELECT * FROM profiles WHERE management_hash = ? AND password_hash IS NULL').get(digest(managementToken)));
   }
-  create(settings) {
-    // Synchronous transaction also enforces capacity across processes sharing this database.
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+  create(settings, passwordHash) {
+    requireHash(passwordHash);
+    return this.transaction(() => {
       if (this.db.prepare('SELECT COUNT(*) AS count FROM profiles').get().count >= this.maxProfiles) {
         throw new AddonError('INSTANCE_FULL', 'This instance is not accepting new configurations right now.', 503);
       }
-      const installToken = token(), managementToken = token(), id = digest(installToken), now = Date.now();
-      this.db.prepare('INSERT INTO profiles VALUES (?, ?, ?, ?, ?)').run(id, digest(managementToken), this.encrypt({ settings, installToken }, id), now, now);
-      this.db.exec('COMMIT');
-      return { id, settings, installToken, managementToken };
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      const installToken = token(), id = digest(installToken), uuid = randomUUID(), now = this.now();
+      // A discarded random hash retains the old NOT NULL schema without
+      // issuing a new management-link capability.
+      this.db.prepare(`INSERT INTO profiles
+        (id, management_hash, encrypted, created_at, updated_at, uuid, password_hash, revision, auth_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`).run(id, digest(token()), this.encrypt({ settings, installToken }, id), now, now, uuid, passwordHash);
+      return this.getByUuid(uuid);
+    });
   }
-  update(managementToken, expectedId, settings) {
-    const installToken = token(), id = digest(installToken);
-    // Optimistic comparison prevents an older in-flight edit from overwriting a newer one.
-    const result = this.db.prepare('UPDATE profiles SET id = ?, encrypted = ?, updated_at = ? WHERE management_hash = ? AND id = ?')
-      .run(id, this.encrypt({ settings, installToken }, id), Date.now(), digest(managementToken), expectedId);
-    if (result.changes !== 1) throw new AddonError('PROFILE_CHANGED', 'This configuration changed or was removed. Reload your management link.', 409);
-    return { id, settings, installToken, managementToken };
+  update(uuid, expectedRevision, settings) {
+    return this.transaction(() => {
+      const previous = this.getByUuid(uuid);
+      if (previous.revision !== expectedRevision) throw changed();
+      const encrypted = this.encrypt({ settings, installToken: previous.installToken }, previous.id);
+      const result = this.db.prepare('UPDATE profiles SET encrypted = ?, revision = revision + 1, updated_at = ? WHERE uuid = ? AND revision = ?')
+        .run(encrypted, this.now(), previous.uuid, expectedRevision);
+      if (result.changes !== 1) throw changed();
+      return this.getByUuid(previous.uuid);
+    });
   }
-  remove(managementToken) {
-    const profile = this.getByManagement(managementToken);
-    this.db.prepare('DELETE FROM profiles WHERE id = ?').run(profile.id);
-    return profile.id;
+  rotate(uuid, expectedRevision) {
+    return this.transaction(() => {
+      const previous = this.getByUuid(uuid);
+      if (previous.revision !== expectedRevision) throw changed();
+      const installToken = token(), id = digest(installToken);
+      const result = this.db.prepare('UPDATE profiles SET id = ?, encrypted = ?, revision = revision + 1, updated_at = ? WHERE uuid = ? AND revision = ?')
+        .run(id, this.encrypt({ settings: previous.settings, installToken }, id), this.now(), previous.uuid, expectedRevision);
+      if (result.changes !== 1) throw changed();
+      return this.getByUuid(previous.uuid);
+    });
+  }
+  changePassword(uuid, expectedAuthVersion, passwordHash) {
+    requireHash(passwordHash);
+    return this.transaction(() => {
+      const previous = this.getByUuid(uuid);
+      if (previous.authVersion !== expectedAuthVersion || !previous.passwordHash) throw changed();
+      const result = this.db.prepare(`UPDATE profiles SET password_hash = ?, auth_version = auth_version + 1,
+        revision = revision + 1, updated_at = ? WHERE uuid = ? AND auth_version = ? AND password_hash IS NOT NULL`)
+        .run(passwordHash, this.now(), previous.uuid, expectedAuthVersion);
+      if (result.changes !== 1) throw changed();
+      this.db.prepare('DELETE FROM profile_sessions WHERE profile_uuid = ?').run(previous.uuid);
+      return this.getByUuid(previous.uuid);
+    });
+  }
+  claim(managementToken, expectedRevision, passwordHash) {
+    requireHash(passwordHash);
+    return this.transaction(() => {
+      const previous = this.getByManagement(managementToken);
+      if (previous.revision !== expectedRevision) throw changed();
+      const result = this.db.prepare(`UPDATE profiles SET password_hash = ?, management_hash = ?,
+        auth_version = auth_version + 1, revision = revision + 1, updated_at = ?
+        WHERE uuid = ? AND revision = ? AND password_hash IS NULL`)
+        .run(passwordHash, digest(token()), this.now(), previous.uuid, expectedRevision);
+      if (result.changes !== 1) throw changed();
+      this.db.prepare('DELETE FROM profile_sessions WHERE profile_uuid = ?').run(previous.uuid);
+      return this.getByUuid(previous.uuid);
+    });
+  }
+  remove(uuid, expectedRevision) {
+    if (!validUuid(uuid)) throw missing();
+    const result = this.db.prepare('DELETE FROM profiles WHERE uuid = ? AND revision = ?').run(uuid.toLowerCase(), expectedRevision);
+    if (result.changes !== 1) throw changed();
+  }
+  issueSession(uuid, expectedAuthVersion, { remember = false } = {}) {
+    return this.transaction(() => {
+      const profile = this.getByUuid(uuid);
+      if (!profile.passwordHash || profile.authVersion !== expectedAuthVersion) throw unauthorized();
+      const now = this.now();
+      this.db.prepare('DELETE FROM profile_sessions WHERE expires_at <= ?').run(now);
+      // Keep at most ten sessions per owner, including the new session.
+      this.db.prepare(`DELETE FROM profile_sessions WHERE token_hash IN (
+        SELECT token_hash FROM profile_sessions WHERE profile_uuid = ? ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 9
+      )`).run(profile.uuid);
+      const sessionToken = token(), expiresAt = now + (remember ? 30 * 24 : 8) * 60 * 60 * 1000;
+      this.db.prepare('INSERT INTO profile_sessions (token_hash, profile_uuid, auth_version, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
+        .run(digest(sessionToken), profile.uuid, profile.authVersion, now, expiresAt);
+      return { token: sessionToken, expiresAt, remember: Boolean(remember) };
+    });
+  }
+  getBySession(sessionToken) {
+    if (!validToken(sessionToken)) throw unauthorized();
+    const row = this.db.prepare(`SELECT profiles.* FROM profile_sessions
+      JOIN profiles ON profiles.uuid = profile_sessions.profile_uuid
+      WHERE profile_sessions.token_hash = ? AND profile_sessions.expires_at > ?
+      AND profile_sessions.auth_version = profiles.auth_version AND profiles.password_hash IS NOT NULL`)
+      .get(digest(sessionToken), this.now());
+    if (!row) throw unauthorized();
+    return this.unpack(row);
+  }
+  revokeSession(sessionToken) {
+    if (validToken(sessionToken)) this.db.prepare('DELETE FROM profile_sessions WHERE token_hash = ?').run(digest(sessionToken));
   }
   close() { this.db.close(); this.key.fill(0); }
 }
