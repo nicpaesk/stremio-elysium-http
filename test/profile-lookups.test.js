@@ -144,7 +144,7 @@ test('assertCurrent uses only installation identity and revision without decrypt
   assert.throws(() => store.assertCurrent(profile.installToken, { ...profile, revision: profile.revision + 1 }), { status: 409 });
   assert.throws(() => store.assertCurrent(profile.installToken, { ...profile, uuid: 'other' }), { status: 409 });
   assert.throws(() => store.assertCurrent('invalid', profile), { status: 404 });
-  const updated = writer.update(profile.uuid, profile.revision, settings);
+  const updated = writer.update(profile.uuid, profile.revision, { ...settings, language: 'French' });
   assert.throws(() => store.assertCurrent(profile.installToken, profile), { status: 409 });
   store.assertCurrent(profile.installToken, updated);
   writer.remove(updated.uuid, updated.revision);
@@ -160,7 +160,7 @@ test('session identity checks current expiry, revocation and owner state without
   let session = writer.issueSession(profile.uuid, profile.authVersion, { remember: true });
   store.decrypt = () => { throw new Error('Must not decrypt session identity'); };
   assert.deepEqual(store.getSessionIdentity(session.token), { uuid: profile.uuid, revision: profile.revision, authVersion: profile.authVersion });
-  profile = writer.update(profile.uuid, profile.revision, settings);
+  profile = writer.update(profile.uuid, profile.revision, { ...settings, language: 'French' });
   assert.equal(store.getSessionIdentity(session.token).revision, profile.revision);
   now = expired.expiresAt;
   assert.throws(() => store.getSessionIdentity(expired.token), { status: 401 });

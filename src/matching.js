@@ -12,18 +12,22 @@ export function parseVideoId(type, id) {
 export const metadataId = video => video.imdbId || (video.tmdbId ? `tmdb:${video.tmdbId}` : `tvdb:${video.tvdbId}`);
 const normalize = value => String(value || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const numericId = value => /^[1-9]\d{0,11}$/.test(String(value)) ? String(value) : undefined;
-export function matchTitles(titles, meta, video) {
+export function titleMatchCriteria(meta, video) {
   const expected = {
     imdb_id: video.imdbId || meta.imdb_id,
     tmdb_id: video.tmdbId || numericId(meta.moviedb_id ?? meta.tmdb_id),
     tvdb_id: video.tvdbId || numericId(meta.tvdb_id),
   };
+  const year = String(meta.year || meta.releaseInfo || '').match(/^\d{4}/)?.[0];
+  return { expected, year };
+}
+export function matchTitles(titles, meta, video) {
+  const { expected, year } = titleMatchCriteria(meta, video);
   const fields = Object.keys(expected).filter(key => expected[key]);
   const conflicts = title => fields.some(key => title[key] && String(title[key]) !== expected[key]);
   const candidates = titles.filter(title => title.type === video.apiType && !conflicts(title));
   const byId = candidates.filter(title => fields.some(key => title[key] && String(title[key]) === expected[key]));
   if (byId.length) return byId;
-  const year = String(meta.year || meta.releaseInfo || '').match(/^\d{4}/)?.[0];
   if (!year) return [];
   const fallback = candidates.filter(title => String(title.year) === year && normalize(title.title) === normalize(meta.name));
   // An ambiguous name/year match must not silently select a different work.

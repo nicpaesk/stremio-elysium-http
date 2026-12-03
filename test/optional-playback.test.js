@@ -172,7 +172,7 @@ test('switching AllDebrid to no provider erases its key, keeps the installation 
   assert.equal(saved.revision, profile.revision + 1);
   assert.equal(saved.settings.hasDebridKey, false);
   assert.equal(Boolean(f.store.getByUuid(profile.uuid).settings.debridKey), false);
-  assert.deepEqual(f.upstream.slice(callsBefore), [{ host: 'elysium-les5zamis.com', path: '/api/v1/me' }]);
+  assert.deepEqual(f.upstream.slice(callsBefore), [], 'Removing a provider must not reverify unchanged Elysium credentials');
   assert.equal((await f.request(`/${tokenOf(profile)}/play/alldebrid/10`)).status, 404);
   const refreshed = await f.streams(saved);
   assert.ok(refreshed[0].url.endsWith('/play/none/10'));

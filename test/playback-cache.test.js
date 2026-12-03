@@ -33,6 +33,44 @@ test('direct links survive the old playback TTL and successful checks have a coo
   assert.equal(generated, 1);
 });
 
+test('peek is synchronous and never resolves or probes missing, due, cancelled or cleared links', async () => {
+  let now = 0, checked = 0;
+  const cache = new PlaybackLinkCache({ now: () => now, checkLink: async () => { checked++; return 200; } });
+  assert.equal(cache.peek('profile', 1), undefined);
+  await cache.load('profile', 1, () => direct(firstUrl));
+  now = 59999;
+  assert.equal(cache.peek('profile', '1'), firstUrl);
+  const controller = new AbortController();
+  controller.abort(new Error('Caller disconnected'));
+  assert.equal(runWithContext({ signal: controller.signal }, () => cache.peek('profile', 1)), undefined);
+  now = 60000;
+  assert.equal(cache.peek('profile', 1), undefined);
+  assert.equal(checked, 0);
+  await cache.load('profile', 1, () => assert.fail('Only a check is due'));
+  assert.equal(cache.peek('profile', 1), firstUrl);
+  assert.equal(checked, 1);
+  cache.clear();
+  assert.equal(cache.peek('profile', 1), undefined);
+});
+
+test('peek and load hits touch LRU without replacing entries or charging the budget again', async () => {
+  const budget = new CacheBudget(4096);
+  let retained = 0;
+  const retain = budget.retain.bind(budget);
+  budget.retain = (...args) => { retained++; return retain(...args); };
+  const cache = new PlaybackLinkCache({ maxEntries: 2, budget });
+  await cache.load('a', 1, () => direct(firstUrl));
+  await cache.load('b', 1, () => direct(nextUrl));
+  const bytes = budget.bytes;
+  assert.equal(cache.peek('a', 1), firstUrl);
+  await cache.load('a', 1, () => assert.fail('The cached link must be reused'));
+  assert.equal(retained, 2);
+  assert.equal(budget.bytes, bytes);
+  await cache.load('c', 1, () => direct(nextUrl));
+  assert.equal(cache.peek('a', 1), firstUrl);
+  assert.equal(cache.peek('b', 1), undefined);
+});
+
 for (const status of [404, 410]) {
   test(`HTTP ${status} causes one coalesced replacement and does not probe the fresh link`, async () => {
     let now = 0, generated = 0, checked = 0;
@@ -163,20 +201,87 @@ test('clear separates new resolutions from old pending work and prevents stale r
   assert.equal(await cache.load('profile', 1, () => assert.fail('The newer retained link must survive')), nextUrl);
 });
 
+test('clearScope removes every retained release in that scope and preserves unrelated links', async () => {
+  const budget = new CacheBudget(4096);
+  const cache = new PlaybackLinkCache({ budget });
+  await cache.load('a', 1, () => direct(firstUrl));
+  await cache.load('a', 2, () => direct(nextUrl));
+  await cache.load('b', 1, () => direct(firstUrl));
+  const before = budget.bytes;
+  cache.clearScope('unknown');
+  assert.equal(budget.bytes, before);
+  cache.clearScope('a');
+  assert.equal(cache.peek('a', 1), undefined);
+  assert.equal(cache.peek('a', 2), undefined);
+  assert.equal(cache.peek('b', 1), firstUrl);
+  assert.ok(budget.bytes > 0 && budget.bytes < before);
+  await cache.load('a', 1, () => direct(nextUrl));
+  assert.equal(cache.peek('a', 1), nextUrl);
+  assert.equal(cache.peek('b', 1), firstUrl);
+});
+
+test('clearScope detaches pending generations without losing their admission accounting', async () => {
+  const cache = new PlaybackLinkCache({ maxPending: 2 });
+  const started = deferred(), waiting = deferred(), newStarted = deferred(), newWaiting = deferred();
+  const old = cache.load('a', 1, async () => { started.resolve(); await waiting.promise; return direct(firstUrl); });
+  await started.promise;
+  cache.clearScope('a');
+  const fresh = cache.load('a', 1, async () => { newStarted.resolve(); await newWaiting.promise; return direct(nextUrl); });
+  await newStarted.promise;
+  await assert.rejects(cache.load('b', 1, () => direct(firstUrl)), { code: 'PLAYBACK_CACHE_BUSY' });
+  assert.equal(cache.peek('a', 1), undefined);
+  newWaiting.resolve();
+  assert.equal(await fresh, nextUrl);
+  waiting.resolve();
+  assert.equal(await old, firstUrl);
+  assert.equal(cache.peek('a', 1), nextUrl);
+  await cache.load('b', 1, () => direct(firstUrl));
+  assert.equal(cache.peek('b', 1), firstUrl);
+});
+
+test('a late check from a cleared scope cannot invalidate its replacement or another scope', async () => {
+  let now = 0, obsoleteResolutions = 0;
+  const started = deferred(), checking = deferred();
+  const cache = new PlaybackLinkCache({ now: () => now, checkLink: async () => {
+    started.resolve(); return checking.promise;
+  } });
+  await cache.load('a', 1, () => direct(firstUrl));
+  now = 60000;
+  const old = cache.load('a', 1, () => {
+    obsoleteResolutions++;
+    return direct('https://c-2.1fichier.com/obsoletegeneration');
+  });
+  const rejected = assert.rejects(old, { code: 'PROFILE_CHANGED', status: 409 });
+  await started.promise;
+  cache.clearScope('a');
+  await cache.load('a', 1, () => direct(nextUrl));
+  await cache.load('b', 1, () => direct(firstUrl));
+  checking.resolve(410);
+  await rejected;
+  assert.equal(obsoleteResolutions, 0);
+  assert.equal(cache.peek('a', 1), nextUrl);
+  assert.equal(cache.peek('b', 1), firstUrl);
+});
+
 test('a late unavailable result after clear cannot delete or replace a newer cached link', async () => {
-  let now = 0;
+  let now = 0, obsoleteResolutions = 0;
   const started = deferred(), checking = deferred();
   const cache = new PlaybackLinkCache({ now: () => now, checkLink: async () => {
     started.resolve(); return checking.promise;
   } });
   await cache.load('profile', 1, () => direct(firstUrl));
   now = 60000;
-  const stale = cache.load('profile', 1, () => direct('https://c-2.1fichier.com/obsoletegeneration'));
+  const stale = cache.load('profile', 1, () => {
+    obsoleteResolutions++;
+    return direct('https://c-2.1fichier.com/obsoletegeneration');
+  });
+  const rejected = assert.rejects(stale, { code: 'PROFILE_CHANGED', status: 409 });
   await started.promise;
   cache.clear();
   await cache.load('profile', 1, () => direct(nextUrl));
   checking.resolve(410);
-  await stale;
+  await rejected;
+  assert.equal(obsoleteResolutions, 0);
   assert.equal(await cache.load('profile', 1, () => assert.fail('The new generation must remain cached')), nextUrl);
 });
 
@@ -220,6 +325,7 @@ test('cancelling the only check waiter retains the link but requires an immediat
   await rejected;
   // Let the shared check release its pending slot after its final waiter leaves.
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cache.peek('profile', 1), undefined, 'An aborted check cannot make the cached link eligible for the fast path');
   assert.equal(await cache.load('profile', 1, () => assert.fail('The cached link must survive')), firstUrl);
   assert.equal(checked, 2, 'An aborted check must not start the completed-check cooldown');
 });

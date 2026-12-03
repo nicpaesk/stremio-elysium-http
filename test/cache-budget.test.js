@@ -26,6 +26,74 @@ test('one budget evicts the least recently read entry across separate caches', (
   assert.equal(budget.bytes, 0);
 });
 
+test('local entry limits use read recency without extending expiry or recharging data', () => {
+  let now = 0, charges = 0;
+  const budget = new CacheBudget(10000);
+  const retain = budget.retain.bind(budget);
+  budget.retain = (...args) => { charges++; return retain(...args); };
+  const disposed = [];
+  const cache = new Cache(100, 2, () => now, { budget, onEvict: value => disposed.push(value) });
+  cache.set('hot', 'A');
+  cache.set('cold', 'B');
+  const original = cache.entries.get('hot'), bytes = budget.bytes;
+  now = 90;
+  for (let count = 0; count < 100; count++) assert.equal(cache.get('hot'), 'A');
+  assert.equal(cache.entries.get('hot'), original);
+  assert.equal(original.expires, 100);
+  assert.equal(charges, 2);
+  assert.equal(budget.bytes, bytes);
+  assert.deepEqual(disposed, []);
+  cache.set('new', 'C');
+  assert.equal(cache.get('cold'), undefined);
+  assert.equal(cache.get('hot'), 'A');
+  assert.deepEqual(disposed, ['B']);
+  now = 100;
+  assert.equal(cache.get('hot'), undefined);
+  assert.equal(cache.get('new'), 'C');
+  assert.deepEqual(disposed, ['B', 'A']);
+});
+
+test('count pressure reclaims recently used expired data before a live least-recent entry', () => {
+  let now = 0;
+  const cache = new Cache(1000, 2, () => now);
+  cache.set('live', 'A', 1000);
+  cache.set('expired', 'B', 1);
+  assert.equal(cache.get('expired'), 'B');
+  now = 2;
+  cache.set('new', 'C', 1000);
+  assert.deepEqual([...cache.entries.keys()], ['live', 'new']);
+});
+
+test('expiry rotation progresses past long-lived entries and ignores immortal entries', () => {
+  let now = 0;
+  const budget = new CacheBudget(1000000);
+  const cache = new Cache(1000, 100, () => now, { budget });
+  for (let index = 0; index < 40; index++) cache.set(`immortal-${index}`, 'live', Infinity);
+  for (let index = 0; index < 40; index++) cache.set(`finite-${index}`, 'live', 10000);
+  cache.set('expires', 'old', 1);
+  now = 2;
+  for (let index = 0; index < 4; index++) cache.set('refresh', 'fresh', 10000);
+  assert.equal(cache.entries.has('expires'), false);
+  assert.equal(cache.entries.has('immortal-0'), true);
+  cache.clear();
+  assert.equal(budget.bytes, 0);
+});
+
+test('global expiry sampling can reclaim finite entries behind many immortal LRU entries', () => {
+  let now = 0;
+  const budget = new CacheBudget(1000000);
+  const immortal = new Cache(Infinity, 100, () => now, { budget });
+  const expiring = new Cache(1, 100, () => now, { budget });
+  for (let index = 0; index < 40; index++) immortal.set(`old-${index}`, 'live');
+  expiring.set('expires', 'old');
+  now = 2;
+  immortal.set('new', 'fresh');
+  assert.equal(expiring.entries.size, 0);
+  assert.equal(immortal.entries.size, 41);
+  immortal.clear();
+  assert.equal(budget.bytes, 0);
+});
+
 test('nested arrays and Sets are charged by retained content rather than JSON object shape', () => {
   const budget = new CacheBudget(1000);
   const cache = new Cache(1000, 10, () => 0, { budget });

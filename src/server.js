@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { createAddon } from './addon.js';
+import { createAddon, cachedPlayback } from './addon.js';
 import { loadConfig } from './config.js';
 import { publicError } from './errors.js';
 import { createHostedServer } from './hosted-server.js';
@@ -21,6 +21,7 @@ export function createServer(config, options = {}) {
 function createSingleServer(config, { addon, logger = console, runtime = createRuntime(config) } = {}) {
   const selectedProvider = configuredProvider(config).id;
   addon ||= createAddon(config, { cacheBudget: runtime.cacheBudget, publicMetadataCache: runtime.publicMetadataCache,
+    lookupCache: runtime.lookupCache,
     playbackLinkCache: runtime.playbackLinkCache,
     accountBackoff: runtime.accountBackoff, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState });
   return http.createServer({ requestTimeout: 60000, headersTimeout: 10000, maxHeaderSize: 16384 }, async (req, res) => {
@@ -57,6 +58,8 @@ function createSingleServer(config, { addon, logger = console, runtime = createR
         if (providerId !== selectedProvider) return send(404, { error: 'Provider changed; refresh the stream list.' });
         // A preflight HEAD must not consume an Elysium download or provider unlock.
         if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
+        const cached = cachedPlayback(config, runtime, releaseId);
+        if (cached !== undefined) { res.writeHead(302, { Location: cached }); return res.end(); }
         const target = await runtime.run(req, res, 'play', () => addon.play(releaseId, providerId), 'single');
         if (res.destroyed) return;
         res.writeHead(302, { Location: target });

@@ -1,12 +1,13 @@
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
-import { createAddon, manifest } from './addon.js';
+import { createAddon, manifest, cachedPlayback } from './addon.js';
+import { clearProfileCaches } from './cache-scopes.js';
 import { normalizeCacheTtl } from './cache-settings.js';
 import { AddonError, publicError } from './errors.js';
 import { Elysium } from './elysium.js';
 import { verifyMetadataManifest } from './metadata.js';
 import { createProvider } from './providers/index.js';
-import { ProfileStore, validateProfile, publicProfile } from './profiles.js';
+import { ProfileStore, validateProfile, publicProfile, sameProfileSettings } from './profiles.js';
 import { hashPassword, verifyPassword, validatePassword } from './passwords.js';
 import { RateLimit, clientAddress } from './limits.js';
 import { createRuntime } from './runtime.js';
@@ -64,13 +65,14 @@ export function createHostedServer(config, options = {}) {
   const sharedOptions = {
     cacheBudget: runtime.cacheBudget, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState,
     ...(runtime.playbackLinkCache ? { playbackLinkCache: runtime.playbackLinkCache } : {}),
+    ...(runtime.lookupCache ? { lookupCache: runtime.lookupCache } : {}),
     ...(runtime.publicMetadataCache ? { publicMetadataCache: runtime.publicMetadataCache } : {}),
     ...(runtime.accountBackoff ? { accountBackoff: runtime.accountBackoff } : {}),
   };
-  const verifyProfile = options.verifyProfile || (async settings => {
-    await new Elysium(settings.elysiumKey, { accountBackoff: runtime.accountBackoff }).get('me');
-    await createProvider(settings, sharedOptions)?.checkAccount();
-    await verifyMetadataManifest(settings.aiometadataUrl);
+  const verifyProfile = options.verifyProfile || (async (settings, changed) => {
+    if (changed.elysium) await new Elysium(settings.elysiumKey, { accountBackoff: runtime.accountBackoff }).get('me');
+    if (changed.provider) await createProvider(settings, sharedOptions)?.checkAccount();
+    if (changed.metadata) await verifyMetadataManifest(settings.aiometadataUrl);
   });
   const pool = new ProfilePool({
     maxIdle: config.profileCacheMaxEntries ?? 100,
@@ -79,12 +81,14 @@ export function createHostedServer(config, options = {}) {
   });
   const cacheKey = profile => `${profile.uuid}:${profile.revision}`;
   const idleTtl = profile => Math.max(1800, ...Object.values(normalizeCacheTtl(profile.settings.cacheTtl))) * 1000;
-  const makeAddon = (profile, installToken) => addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl,
-    addonToken: installToken, playbackCacheRevision: profile.revision }, sharedOptions);
+  const addonConfig = (profile, installToken = profile.installToken) => ({ ...profile.settings,
+    publicBaseUrl: config.publicBaseUrl, addonToken: installToken });
+  const makeAddon = (profile, installToken) => addonFactory(addonConfig(profile, installToken), sharedOptions);
   async function useAddon(profile, installToken, operation) {
     const lease = pool.acquire(cacheKey(profile), () => makeAddon(profile, installToken), idleTtl(profile));
     const taskTracker = new WorkTracker();
-    try { return await runWithContext({ ...currentContext(), taskTracker }, () => operation(lease.value)); }
+    try { return await runWithContext({ ...currentContext(), taskTracker,
+      assertCurrent: () => stillCurrent(profile, installToken) }, () => operation(lease.value)); }
     finally {
       // The caller can stop waiting before a shared factory or detached provider
       // transaction finishes. Keep its instance and work slot until that tail ends.
@@ -103,10 +107,10 @@ export function createHostedServer(config, options = {}) {
   const profileRequestLimit = new RateLimit(config.profileRequestsPerMinute ?? 240, 60 * 1000, profileLimitOptions);
   const loadedAssets = new Map([...assets].map(([route, [file, type]]) => [route, { type, body: readFileSync(new URL(`../public/${file}`, import.meta.url)) }]));
   let verifying = 0;
-  const check = (settings, req, res, scope) => runtime.run(req, res, 'verify', async () => {
+  const check = (settings, req, res, scope, changed = { elysium: true, provider: true, metadata: true }) => runtime.run(req, res, 'verify', async () => {
     if (verifying >= 20) throw new AddonError('SERVER_BUSY', 'The server is busy checking accounts. Try again shortly.', 503);
     verifying++;
-    try { await verifyProfile(settings); } finally { verifying--; }
+    try { await verifyProfile(settings, changed); } finally { verifying--; }
   }, scope);
   function links(profile) {
     const manifestUrl = `${config.publicBaseUrl}/${profile.installToken}/manifest.json`;
@@ -197,7 +201,7 @@ export function createHostedServer(config, options = {}) {
         // Creation and login remain IP-limited; authenticated management is
         // charged once to the stored UUID before accepting the body. Legacy
         // body-carried management tokens retain the unauthenticated IP guard.
-        const sessionRoute = (req.method === 'POST' && ['/api/session', '/api/logout', '/api/profiles/rotate', '/api/profiles/password'].includes(url.pathname)) ||
+        const sessionRoute = (req.method === 'POST' && ['/api/session', '/api/logout', '/api/profiles/rotate', '/api/profiles/password', '/api/profiles/cache'].includes(url.pathname)) ||
           (url.pathname === '/api/profiles' && ['PATCH', 'DELETE'].includes(req.method));
         let sessionProfile;
         if (sessionRoute) {
@@ -265,9 +269,27 @@ export function createHostedServer(config, options = {}) {
           const revision = expectedRevision(body);
           if (previous.revision !== revision) throw changed();
           const settings = validateProfile(body, previous.settings);
-          await check(settings, req, res, previous.uuid);
+          if (sameProfileSettings(settings, previous.settings)) return send(200, links(previous));
+          const verification = {
+            elysium: settings.elysiumKey !== previous.settings.elysiumKey,
+            provider: settings.debridProvider !== 'none' && (settings.debridProvider !== previous.settings.debridProvider || settings.debridKey !== previous.settings.debridKey),
+            metadata: Boolean(settings.aiometadataUrl) && settings.aiometadataUrl !== previous.settings.aiometadataUrl,
+          };
+          if (Object.values(verification).some(Boolean)) await check(settings, req, res, previous.uuid, verification);
           authenticate(req, body);
           const profile = store.update(previous.uuid, revision, settings);
+          clearProfileCaches(runtime, addonConfig(previous), { next: addonConfig(profile) });
+          pool.retire(cacheKey(previous));
+          return send(200, links(profile));
+        }
+        if (url.pathname === '/api/profiles/cache' && req.method === 'POST') {
+          const previous = authenticate(req, body);
+          admitManagement(previous);
+          const revision = expectedRevision(body);
+          if (previous.revision !== revision) throw changed();
+          if (!['search', 'playback'].includes(body.cache)) throw new AddonError('INVALID_CONFIG', 'Choose search or playback cache.', 400);
+          const profile = store.bumpRevision(previous.uuid, revision);
+          clearProfileCaches(runtime, addonConfig(previous), { group: body.cache });
           pool.retire(cacheKey(previous));
           return send(200, links(profile));
         }
@@ -277,6 +299,7 @@ export function createHostedServer(config, options = {}) {
           const revision = expectedRevision(body);
           await currentPassword(req, body, previous);
           const profile = store.rotate(previous.uuid, revision);
+          clearProfileCaches(runtime, addonConfig(previous));
           pool.retire(cacheKey(previous));
           return send(200, links(profile));
         }
@@ -298,6 +321,7 @@ export function createHostedServer(config, options = {}) {
           const revision = expectedRevision(body);
           await currentPassword(req, body, previous);
           store.remove(previous.uuid, revision);
+          clearProfileCaches(runtime, addonConfig(previous));
           pool.retire(cacheKey(previous));
           setCookie(res, null);
           return send(200, { deleted: true });
@@ -344,6 +368,14 @@ export function createHostedServer(config, options = {}) {
       }
       if (parts[1] !== profile.settings.debridProvider) throw new AddonError('PROVIDER_CHANGED', 'Refresh the stream list for the configured provider.', 404);
       if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
+      // This synchronous path performs no upstream work and needs no work-queue
+      // slot. All token, profile and IP limits above still apply to every hit.
+      const cached = cachedPlayback(addonConfig(profile, installToken), runtime, parts[2]);
+      if (cached !== undefined) {
+        stillCurrent(profile, installToken);
+        res.writeHead(302, { Location: cached });
+        return res.end();
+      }
       const location = await runtime.run(req, res, 'play', () => {
         stillCurrent(profile, installToken);
         return useAddon(profile, installToken, addon => addon.play(parts[2], parts[1]));

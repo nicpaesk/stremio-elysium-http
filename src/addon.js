@@ -1,5 +1,6 @@
-import { Cache } from './cache.js';
-import { createHash } from 'node:crypto';
+import { ScopedCache } from './scoped-cache.js';
+import { cacheScopes } from './cache-scopes.js';
+import { compactMetadata, compactTitle, compactRelease } from './cache-data.js';
 import { normalizeCacheTtl, normalizePlaybackCacheMode } from './cache-settings.js';
 import { PlaybackLinkCache } from './playback-cache.js';
 import { AddonError } from './errors.js';
@@ -7,11 +8,11 @@ import { Elysium, isDirectOneFichierUrl } from './elysium.js';
 import { createProvider, configuredProvider } from './providers/index.js';
 import { httpUrl } from './http.js';
 import { createMetadataResolver, episodeIsConsistent } from './metadata.js';
-import { parseVideoId, metadataId, matchTitles, usableRelease, isVideo, isArchive } from './matching.js';
+import { parseVideoId, metadataId, titleMatchCriteria, matchTitles, usableRelease, isVideo, isArchive } from './matching.js';
 import { WorkTracker, currentContext, runWithContext, trackWork } from './work.js';
 
 export const manifest = {
-  id: 'org.nicpaesk.elysium.http', version: '0.9.0', name: 'Elysium HTTP',
+  id: 'org.nicpaesk.elysium.http', version: '0.10.0', name: 'Elysium HTTP',
   description: 'HTTP streams from Elysium. Ready-to-play links stream directly; share links use your selected playback provider.',
   resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
   types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],
@@ -21,7 +22,18 @@ export const manifest = {
 const values = value => Array.isArray(value) ? value.join(', ') : typeof value === 'string' ? value : '';
 const qualityRank = release => Number(`${release.quality} ${release.file_name}`.match(/(2160|1080|720|480)p/i)?.[1] || 0);
 
-export function createAddon(config, { fetchImpl, elysium, debrid, metadata, metadataRequest, cacheBudget, publicMetadataCache, playbackLinkCache, accountBackoff, jobRegistry, state, now = Date.now } = {}) {
+export function cachedPlayback(config, { lookupCache, playbackLinkCache }, id) {
+  const scopes = cacheScopes(config), ttl = normalizeCacheTtl(config.cacheTtl);
+  const reuse = normalizePlaybackCacheMode(config.playbackCacheMode, config.cacheTtl) === 'reuse';
+  if (reuse) {
+    const direct = playbackLinkCache?.peek(scopes.direct, String(id));
+    if (direct !== undefined) return direct;
+  }
+  const timed = lookupCache?.get(scopes.playback, String(id), ttl.playback * 1000);
+  return reuse && timed?.direct === true ? undefined : timed?.url;
+}
+
+export function createAddon(config, { fetchImpl, elysium, debrid, metadata, metadataRequest, cacheBudget, publicMetadataCache, lookupCache, playbackLinkCache, accountBackoff, jobRegistry, state, now = Date.now } = {}) {
   const provider = configuredProvider(config);
   const tracker = new WorkTracker();
   elysium ||= new Elysium(config.elysiumKey, { fetchImpl, language: config.language, accountBackoff });
@@ -29,41 +41,40 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, meta
   const ttl = normalizeCacheTtl(config.cacheTtl);
   const playbackMode = normalizePlaybackCacheMode(config.playbackCacheMode, config.cacheTtl);
   const retainedLinks = playbackLinkCache || new PlaybackLinkCache({ maxEntries: 100, budget: cacheBudget, now });
-  // Retention is independent of profile-instance lifetime, but never crosses
-  // installation tokens, account credentials, or saved profile revisions.
-  const playbackScope = createHash('sha256').update(JSON.stringify([
-    config.addonToken, config.elysiumKey, provider.id, config.debridKey ?? config.alldebridKey,
-    config.playbackCacheRevision ?? 0,
-  ])).digest('hex');
-  const metaCache = new Cache(ttl.metadata * 1000, 300, now, { budget: cacheBudget });
-  const releaseCache = new Cache(ttl.releases * 1000, 300, now, { budget: cacheBudget });
-  const playbackCache = new Cache(ttl.playback * 1000, 100, now, { budget: cacheBudget });
-  const hosterCache = new Cache(ttl.hoster * 1000, 100, now, { budget: cacheBudget });
-  metadata ||= createMetadataResolver(config, { fetchImpl, metadataRequest, now, cacheBudget, publicMetadataCache });
+  const lookups = lookupCache || new ScopedCache({ maxEntries: 1000, budget: cacheBudget, now });
+  const scopes = cacheScopes(config);
+  metadata ||= createMetadataResolver(config, { fetchImpl, metadataRequest, now, cacheBudget, publicMetadataCache,
+    lookupCache: lookups, cacheScopes: scopes });
   const idPrefixes = config.aiometadataUrl ? ['tt', 'tmdb:', 'tvdb:'] : ['tt'];
 
   async function streams(type, id) {
     const video = parseVideoId(type, id);
     if (!video || (!config.aiometadataUrl && !video.imdbId)) return { streams: [], cacheMaxAge: 0 };
-    const releases = await releaseCache.load(`${type}:${metadataId(video)}`, async () => {
-      // The public cache applies this profile's TTL to the original fetch time.
-      // A second local metadata cache would incorrectly start that age again.
-      const meta = metadata.sharedPublicCache ? await metadata(type, metadataId(video))
-        : await metaCache.load(`${type}:${metadataId(video)}`, () => metadata(type, metadataId(video)));
-      const results = await elysium.searchTitles(meta.name, video.apiType);
-      const titles = matchTitles(results, meta, video);
-      const rows = new Map();
-      // Sequential requests respect upstream limits and avoid a fan-out for ambiguous names.
-      for (const title of titles) {
-        for (const release of await elysium.releases(title.id, video.apiType)) {
-          if (release.title?.id === title.id) rows.set(release.id, release);
-        }
-      }
-      return { meta, rows: [...rows.values()], titleIds: new Set(titles.map(title => title.id)) };
-    });
-    if (!episodeIsConsistent(releases.meta, video, { requireVideo: Boolean(config.aiometadataUrl) })) return { streams: [], cacheMaxAge: 0 };
-    const matching = releases.rows
-      .filter(release => usableRelease(release, video, releases.titleIds))
+    // Metadata freshness is checked independently of title matching/releases.
+    const meta = metadata.sharedPublicCache ? await metadata(type, metadataId(video))
+      : await lookups.load(scopes.metadata, `${type}:${metadataId(video)}`, ttl.metadata * 1000,
+        async () => compactMetadata(await metadata(type, metadataId(video))));
+    currentContext().assertCurrent?.();
+    if (!episodeIsConsistent(meta, video, { requireVideo: Boolean(config.aiometadataUrl) })) return { streams: [], cacheMaxAge: 0 };
+    const { expected, year } = titleMatchCriteria(meta, video);
+    const titleKey = JSON.stringify([video.apiType, meta.name, year,
+      expected.imdb_id, expected.tmdb_id, expected.tvdb_id]);
+    const candidates = await lookups.load(scopes.titles, titleKey, ttl.titles * 1000, async () =>
+      matchTitles(await elysium.searchTitles(meta.name, video.apiType), meta, video).map(compactTitle),
+    { emptyTtlMs: Math.min(ttl.titles, ttl.releases) * 1000 });
+    currentContext().assertCurrent?.();
+    // Keep conflict checking even when an identifier alias hits a title mapping.
+    const titles = matchTitles(candidates, meta, video);
+    const titleIds = new Set(titles.map(title => title.id)), rows = new Map();
+    for (const title of titles) {
+      const releases = await lookups.load(scopes.releases, `${video.apiType}:${title.id}`, ttl.releases * 1000,
+        async () => (await elysium.releases(title.id, video.apiType))
+          .filter(release => release.title?.id === title.id).map(compactRelease));
+      currentContext().assertCurrent?.();
+      for (const release of releases) rows.set(release.id, release);
+    }
+    const matching = [...rows.values()]
+      .filter(release => usableRelease(release, video, titleIds))
       .sort((a, b) => qualityRank(b) - qualityRank(a) || b.id - a.id)
       .slice(0, config.maxStreams);
     return {
@@ -89,13 +100,13 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, meta
   }
 
   async function resolvePlayback(id) {
-    const hoster = await hosterCache.load(id, () => elysium.hosterLink(id));
+    const hoster = await lookups.load(scopes.hoster, String(id), ttl.hoster * 1000, () => elysium.hosterLink(id));
     const direct = isDirectOneFichierUrl(hoster);
     let result;
     if (direct) {
       // Generated download URLs have their own reuse/validation policy;
       // ordinary share-link retention must not bypass that policy.
-      hosterCache.delete(id);
+      lookups.delete(scopes.hoster, String(id));
       const release = await elysium.get(`ddls/${id}`);
       if (!release || !Number.isSafeInteger(release.id) || String(release.id) !== String(id)) {
         throw new AddonError('ELYSIUM_INVALID_RESPONSE', 'Elysium returned invalid release details.');
@@ -124,17 +135,22 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, meta
   async function play(id, providerId = provider.id) {
     // Cached Stremio options from a previous configuration must not use a different account.
     if (providerId !== provider.id) throw new AddonError('PROVIDER_CHANGED', 'The selected playback provider has changed. Refresh the stream list.', 404);
-    if (playbackMode === 'ttl') return (await playbackCache.load(id, () => resolvePlayback(id))).url;
-    return retainedLinks.load(playbackScope, String(id), async () => {
-      const result = await playbackCache.load(id, () => resolvePlayback(id));
+    if (playbackMode === 'ttl') return (await lookups.load(scopes.playback, String(id), ttl.playback * 1000, () => resolvePlayback(id))).url;
+    // A previous fixed-TTL policy may have retained an unchecked direct link.
+    // Resolve it under the reuse policy instead of treating it as newly issued.
+    if (lookups.get(scopes.playback, String(id), ttl.playback * 1000)?.direct === true) {
+      lookups.delete(scopes.playback, String(id));
+    }
+    return retainedLinks.load(scopes.direct, String(id), async () => {
+      const result = await lookups.load(scopes.playback, String(id), ttl.playback * 1000, () => resolvePlayback(id));
       // Only Elysium-generated direct links use indefinite, checked retention.
       // Optional provider links retain their configured fixed-duration policy.
-      if (result.direct) playbackCache.delete(id);
+      if (result.direct) lookups.delete(scopes.playback, String(id));
       return result;
-    });
+    }, { producerScope: scopes.playback });
   }
   function dispose() {
-    for (const cache of [metaCache, releaseCache, playbackCache, hosterCache]) { cache.ttlMs = 0; cache.clear(); }
+    if (!lookupCache) lookups.clear();
     if (!playbackLinkCache) retainedLinks.clear();
     metadata.dispose?.();
   }

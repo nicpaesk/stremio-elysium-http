@@ -1,8 +1,8 @@
 import { AddonError } from './errors.js';
 
 // Persisted and exposed in seconds; Cache itself uses milliseconds.
-export const DEFAULT_CACHE_TTL = Object.freeze({ metadata: 3600, releases: 300, hoster: 1800, playback: 60 });
-export const MAX_CACHE_TTL = Object.freeze({ metadata: 86400, releases: 86400, hoster: 86400, playback: 3600 });
+export const DEFAULT_CACHE_TTL = Object.freeze({ metadata: 3600, titles: 21600, releases: 300, hoster: 1800, playback: 60 });
+export const MAX_CACHE_TTL = Object.freeze({ metadata: 86400, titles: 86400, releases: 86400, hoster: 86400, playback: 3600 });
 export const DEFAULT_PLAYBACK_CACHE_MODE = 'reuse';
 
 export function normalizePlaybackCacheMode(mode, cacheTtl) {

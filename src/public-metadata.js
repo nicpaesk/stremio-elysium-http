@@ -41,6 +41,7 @@ export class PublicMetadataCache {
   #budget;
   #pending = new Map();
   #generation = 0;
+  #retentionAttempted = new WeakSet();
   #now;
 
   constructor({ maxEntries = 1000, maxBytes = 32 * 1024 * 1024, budget, now = Date.now } = {}) {
@@ -64,18 +65,25 @@ export class PublicMetadataCache {
       const cached = this.#cache.get(key);
       if (cached && this.#now() - cached.fetchedAt < ttlMs) return structuredClone(cached.metadata);
     }
-    if (!this.#pending.has(key) && this.#pending.size >= MAX_PENDING) {
+    const generation = this.#generation;
+    const pendingKey = `${generation}:${key}`;
+    if (!this.#pending.has(pendingKey) && this.#pending.size >= MAX_PENDING) {
       throw new AddonError('METADATA_BUSY', 'Too many metadata lookups are in progress. Try again shortly.', 503);
     }
-    const generation = this.#generation;
-    const result = await shareWork(this.#pending, key, async () => ({
+    const result = await shareWork(this.#pending, pendingKey, async () => ({
       metadata: structuredClone(validateMetadata(await fetchMetadata(), type, id)),
       fetchedAt: this.#now(),
     }));
     // A ttl=0 caller neither reads retained data nor causes it to be retained.
     // Another waiter with a positive TTL can retain the same completed fetch.
     const remaining = MAX_AGE_MS - (this.#now() - result.fetchedAt);
-    if (ttlMs > 0 && remaining > 0 && generation === this.#generation) this.#cache.set(key, result, remaining);
+    if (ttlMs > 0 && remaining > 0 && generation === this.#generation && !this.#retentionAttempted.has(result)) {
+      // One shared fetch can have hundreds of waiters. Retain its result once,
+      // even if byte/count limits reject it or another cache immediately evicts
+      // it. A zero-TTL waiter never makes this decision for positive waiters.
+      this.#retentionAttempted.add(result);
+      this.#cache.set(key, result, remaining);
+    }
     return structuredClone(result.metadata);
   }
 

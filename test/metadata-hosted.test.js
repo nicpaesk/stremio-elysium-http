@@ -27,10 +27,13 @@ function assertRedacted(value) {
 async function fixture(t) {
   const dataDir = mkdtempSync(join(tmpdir(), 'elysium-metadata-http-'));
   const config = { mode: 'multi', encryptionKey: 'b2'.repeat(32), dataDir, maxProfiles: 10, trustedProxyHops: 0 };
-  const instances = [], verified = [], logs = [];
+  const instances = [], verified = [], verificationChanges = [], logs = [];
   const server = createHostedServer(config, {
     logger: { error: message => logs.push(message) },
-    verifyProfile: async settings => { verified.push(structuredClone(settings)); },
+    verifyProfile: async (settings, changed) => {
+      verified.push(structuredClone(settings));
+      verificationChanges.push(structuredClone(changed));
+    },
     addonFactory: settings => {
       instances.push(structuredClone(settings));
       const generation = instances.length;
@@ -80,18 +83,18 @@ async function fixture(t) {
     assert.equal(response.status, 200);
     return response.json();
   };
-  const patch = async (user, fields) => {
+  const patch = async (user, fields, { changed = true } = {}) => {
     const response = await request('/api/profiles', 'PATCH', { uuid: user.profile.uuid, revision: user.profile.revision, ...fields }, user.cookie);
     assert.equal(response.status, 200);
     const updated = await response.json();
     assert.equal(updated.uuid, user.profile.uuid);
     assert.equal(updated.manifestUrl, user.profile.manifestUrl);
-    assert.ok(updated.revision > user.profile.revision);
+    assert.equal(updated.revision, user.profile.revision + (changed ? 1 : 0));
     assertRedacted(updated);
     user.profile = updated;
     return updated;
   };
-  return { request, create, read, stream, patch, instances, verified, logs, dataDir };
+  return { request, create, read, stream, patch, instances, verified, verificationChanges, logs, dataDir };
 }
 
 test('AIOMetadata profile lifecycle hides URLs, retains blank edits and refreshes the stable installation', async t => {
@@ -99,6 +102,7 @@ test('AIOMetadata profile lifecycle hides URLs, retains blank edits and refreshe
   const user = await f.create(firstUrl);
   assert.equal(user.profile.settings.hasAiometadataUrl, true);
   assert.equal(f.verified.at(-1).aiometadataUrl, firstUrl);
+  assert.equal(f.verified.length, 1);
   assert.equal((await f.read(user)).settings.hasAiometadataUrl, true);
   assert.equal(f.instances.length, 0);
 
@@ -110,20 +114,22 @@ test('AIOMetadata profile lifecycle hides URLs, retains blank edits and refreshe
 
   await f.patch(user, { aiometadataUrl: '', language: 'French' });
   assert.equal(user.profile.settings.hasAiometadataUrl, true);
-  assert.equal(f.verified.at(-1).aiometadataUrl, firstUrl);
+  assert.equal(f.verified.length, 1, 'Retaining the metadata source must not verify unchanged credentials');
   assert.equal((await f.stream(user.profile)).streams[0].name, 'Instance 2');
   assert.equal(f.instances.at(-1).aiometadataUrl, firstUrl);
 
   await f.patch(user, { aiometadataUrl: secondUrl });
   assert.equal(user.profile.settings.hasAiometadataUrl, true);
   assert.equal(f.verified.at(-1).aiometadataUrl, secondUrl);
+  assert.equal(f.verified.length, 2);
+  assert.deepEqual(f.verificationChanges.at(-1), { elysium: false, provider: false, metadata: true });
   assert.equal((await f.stream(user.profile)).streams[0].name, 'Instance 3');
   assert.equal(f.instances.at(-1).aiometadataUrl, secondUrl);
 
   // Explicit clearing wins even if a stale form also submits a replacement URL.
   await f.patch(user, { aiometadataUrl: firstUrl, clearAiometadataUrl: true });
   assert.equal(user.profile.settings.hasAiometadataUrl, false);
-  assert.equal(f.verified.at(-1).aiometadataUrl, '');
+  assert.equal(f.verified.length, 2, 'Restoring public Cinemeta must not verify unchanged credentials');
   assert.equal((await f.stream(user.profile)).streams[0].name, 'Instance 4');
   assert.equal(f.instances.at(-1).aiometadataUrl, '');
   assert.equal((await f.read(user)).settings.hasAiometadataUrl, false);
@@ -151,9 +157,12 @@ test('default Cinemeta settings and private metadata sources stay isolated betwe
   assert.equal(f.instances.length, 2);
   assert.equal(f.instances[0].aiometadataUrl, firstUrl);
   assert.equal(f.instances[1].aiometadataUrl, '');
-  await f.patch(standard, { aiometadataUrl: '' });
+  const verificationCount = f.verified.length;
+  await f.patch(standard, { aiometadataUrl: '' }, { changed: false });
   assert.equal(standard.profile.settings.hasAiometadataUrl, false);
+  assert.equal(f.verified.length, verificationCount, 'A no-op save must not reverify credentials');
   await f.stream(standard.profile);
+  assert.equal(f.instances.length, 2, 'A no-op save must retain the existing add-on instance');
   assert.equal(f.instances.at(-1).aiometadataUrl, '');
   const count = f.instances.length;
   await f.stream(custom.profile);

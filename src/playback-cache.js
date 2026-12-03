@@ -11,7 +11,8 @@ const busy = () => new AddonError('PLAYBACK_CACHE_BUSY', 'Too many playback link
 export class PlaybackLinkCache {
   #cache;
   #pending = new Map();
-  #generation = 0;
+  #scopes = new Map();
+  #entryScopes = new Map();
 
   constructor({ maxEntries = 10000, maxPending = 1000, budget, now = Date.now, checkIntervalMs = 60000, checkLink = checkDirectLink } = {}) {
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 0
@@ -24,56 +25,109 @@ export class PlaybackLinkCache {
     this.now = now;
     this.checkIntervalMs = checkIntervalMs;
     this.checkLink = checkLink;
-    this.#cache = new Cache(Infinity, maxEntries, now, { budget });
+    this.#cache = new Cache(Infinity, maxEntries, now, { budget, onEvict: (_value, key) => {
+      const state = this.#entryScopes.get(key);
+      if (!state) return;
+      this.#entryScopes.delete(key);
+      state.entries.delete(key);
+      this.#pruneScope(state);
+    } });
   }
 
-  async load(scope, id, factory) {
+  #scopeKey(scope) {
+    return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+  }
+
+  #entryKey(scope, id) {
+    return createHash('sha256').update(JSON.stringify([scope, String(id)])).digest('hex');
+  }
+
+  #pruneScope(state) {
+    if (!state.entries.size && !state.work.size && this.#scopes.get(state.key) === state) this.#scopes.delete(state.key);
+  }
+
+  peek(scope, id) {
+    if (currentSignal()?.aborted || !this.#scopes.has(this.#scopeKey(scope))) return undefined;
+    const cached = this.#cache.get(this.#entryKey(scope, id));
+    return cached && this.now() - cached.checkedAt < this.checkIntervalMs ? cached.url : undefined;
+  }
+
+  async load(scope, id, factory, { producerScope = scope } = {}) {
     currentSignal()?.throwIfAborted();
-    const key = createHash('sha256').update(JSON.stringify([scope, String(id)])).digest('hex');
-    const generation = this.#generation;
-    // Keep old work counted after clear(), without letting new requests join it.
-    const pendingKey = `${generation}:${key}`;
-    if (!this.#pending.has(pendingKey) && this.#pending.size >= this.maxPending) throw busy();
+    const scopeKey = this.#scopeKey(scope), key = this.#entryKey(scope, id);
+    // Completed Elysium links are independent of the optional provider. A
+    // pending factory is not: before resolving the source it may still need
+    // that provider/account. Do not join a previous account's producer.
+    const workKey = this.#entryKey(producerScope, id);
+    let state = this.#scopes.get(scopeKey);
+    let pendingKey = state?.work.get(workKey);
+    if (!pendingKey && this.#pending.size >= this.maxPending) throw busy();
+    if (!state) {
+      state = { key: scopeKey, entries: new Set(), work: new Map() };
+      this.#scopes.set(scopeKey, state);
+    }
+    if (!pendingKey) {
+      // Object identity separates new work after invalidation. Detached work
+      // stays in #pending until it settles, so clearing cannot evade its bound.
+      pendingKey = {};
+      state.work.set(workKey, pendingKey);
+    }
+    const current = () => this.#scopes.get(scopeKey) === state;
     return shareWork(this.#pending, pendingKey, async () => {
-      currentSignal()?.throwIfAborted();
-      const cached = generation === this.#generation ? this.#cache.get(key) : undefined;
-      if (cached) {
-        // Cache.get touches the global byte budget; set also refreshes the
-        // per-cache LRU order without introducing an age-based expiration.
-        this.#cache.set(key, cached);
-        if (this.now() - cached.checkedAt < this.checkIntervalMs) return cached.url;
-        let status;
-        try { status = await waitFor(this.checkLink(cached.url)); }
-        catch (error) {
+      try {
+        currentSignal()?.throwIfAborted();
+        const cached = current() ? this.#cache.get(key) : undefined;
+        if (cached) {
+          if (this.now() - cached.checkedAt < this.checkIntervalMs) return cached.url;
+          let status;
+          try { status = await waitFor(this.checkLink(cached.url)); }
+          catch (error) {
+            currentSignal()?.throwIfAborted();
+            // A timeout, unsupported HEAD, or other inconclusive check must not
+            // turn into an extra Elysium download generation.
+            status = null;
+          } finally {
+            if (!currentSignal()?.aborted && current() && this.#cache.get(key) === cached) {
+              cached.checkedAt = this.now();
+            }
+          }
           currentSignal()?.throwIfAborted();
-          // A timeout, unsupported HEAD, or other inconclusive check must not
-          // turn into an extra Elysium download generation.
-          status = null;
-        } finally {
-          if (!currentSignal()?.aborted && generation === this.#generation && this.#cache.get(key) === cached) {
-            cached.checkedAt = this.now();
-            this.#cache.set(key, cached);
+          if (status !== 404 && status !== 410) return cached.url;
+          if (current() && this.#cache.get(key) === cached) this.#cache.delete(key);
+        }
+
+        // A scope can be cleared while an advisory HEAD is outstanding. Do
+        // not let that obsolete check start a new resolution after the clear.
+        if (!current()) throw new AddonError('PROFILE_CHANGED', 'This configuration changed. Reload it and try again.', 409);
+        const result = await factory();
+        currentSignal()?.throwIfAborted();
+        if (!result || typeof result.url !== 'string') {
+          throw new AddonError('INVALID_PLAYBACK_URL', 'The playback link could not be resolved.', 502);
+        }
+        if (current() && result.direct === true && isDirectOneFichierUrl(result.url)) {
+          this.#cache.set(key, { url: result.url, checkedAt: this.now() });
+          if (this.#cache.entries.has(key)) {
+            state.entries.add(key);
+            this.#entryScopes.set(key, state);
           }
         }
-        currentSignal()?.throwIfAborted();
-        if (status !== 404 && status !== 410) return cached.url;
-        if (generation === this.#generation && this.#cache.get(key) === cached) this.#cache.delete(key);
+        return result.url;
+      } finally {
+        if (state.work.get(workKey) === pendingKey) state.work.delete(workKey);
+        this.#pruneScope(state);
       }
-
-      const result = await factory();
-      currentSignal()?.throwIfAborted();
-      if (!result || typeof result.url !== 'string') {
-        throw new AddonError('INVALID_PLAYBACK_URL', 'The playback link could not be resolved.', 502);
-      }
-      if (generation === this.#generation && result.direct === true && isDirectOneFichierUrl(result.url)) {
-        this.#cache.set(key, { url: result.url, checkedAt: this.now() });
-      }
-      return result.url;
     });
   }
 
+  clearScope(scope) {
+    const scopeKey = this.#scopeKey(scope), state = this.#scopes.get(scopeKey);
+    if (!state) return;
+    this.#scopes.delete(scopeKey);
+    for (const key of state.entries) this.#cache.delete(key);
+  }
+
   clear() {
-    this.#generation++;
+    this.#scopes.clear();
     this.#cache.clear();
   }
 }

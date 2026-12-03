@@ -68,6 +68,10 @@ export function publicProfile(settings) {
     hasAiometadataUrl: Boolean(settings.aiometadataUrl) };
 }
 
+export function sameProfileSettings(first, second) {
+  return JSON.stringify(validateProfile({}, first)) === JSON.stringify(validateProfile({}, second));
+}
+
 export class ProfileStore {
   #statements;
   #payloadCache;
@@ -132,6 +136,7 @@ export class ProfileStore {
           (id, management_hash, encrypted, created_at, updated_at, uuid, password_hash, revision, auth_version)
           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`,
         update: 'UPDATE profiles SET encrypted = ?, revision = revision + 1, updated_at = ? WHERE uuid = ? AND revision = ?',
+        bumpRevision: 'UPDATE profiles SET revision = revision + 1, updated_at = ? WHERE uuid = ? AND revision = ?',
         rotate: 'UPDATE profiles SET id = ?, encrypted = ?, revision = revision + 1, updated_at = ? WHERE uuid = ? AND revision = ?',
         password: `UPDATE profiles SET password_hash = ?, auth_version = auth_version + 1,
           revision = revision + 1, updated_at = ? WHERE uuid = ? AND auth_version = ? AND password_hash IS NOT NULL`,
@@ -223,6 +228,7 @@ export class ProfileStore {
     return this.transaction(() => {
       const previous = this.getByUuid(uuid);
       if (previous.revision !== expectedRevision) throw changed();
+      if (sameProfileSettings(previous.settings, settings)) return previous;
       const encrypted = this.encrypt({ settings, installToken: previous.installToken }, previous.id);
       const result = this.#statements.update
         .run(encrypted, this.now(), previous.uuid, expectedRevision);
@@ -230,6 +236,13 @@ export class ProfileStore {
       this.#payloadCache.delete(previous.uuid);
       return this.getByUuid(previous.uuid);
     });
+  }
+  bumpRevision(uuid, expectedRevision) {
+    if (!validUuid(uuid)) throw missing();
+    const result = this.#statements.bumpRevision.run(this.now(), uuid.toLowerCase(), expectedRevision);
+    if (result.changes !== 1) throw changed();
+    this.#payloadCache.delete(uuid.toLowerCase());
+    return this.getByUuid(uuid);
   }
   rotate(uuid, expectedRevision) {
     return this.transaction(() => {

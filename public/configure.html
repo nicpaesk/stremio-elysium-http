@@ -101,12 +101,20 @@
               </fieldset>
               <div class="cache-grid">
                 <div><label for="cache-metadata">Title metadata <span class="optional">seconds</span></label><input id="cache-metadata" name="cacheMetadata" type="number" min="0" max="86400" step="1" value="3600" required aria-describedby="cache-help cache-metadata-help"><p class="field-help" id="cache-metadata-help">Default: 3600 (1 hour). Maximum: 86400 (24 hours).</p></div>
-                <div><label for="cache-releases">Elysium search and releases <span class="optional">seconds</span></label><input id="cache-releases" name="cacheReleases" type="number" min="0" max="86400" step="1" value="300" required aria-describedby="cache-help cache-releases-help"><p class="field-help" id="cache-releases-help">Default: 300 (5 minutes). Maximum: 86400 (24 hours).</p></div>
+                <div><label for="cache-titles">Title matches <span class="optional">seconds</span></label><input id="cache-titles" name="cacheTitles" type="number" min="0" max="86400" step="1" value="21600" required aria-describedby="cache-help cache-titles-help"><p class="field-help" id="cache-titles-help">Default: 21600 (6 hours). Maximum: 86400 (24 hours). Reuses matches to Elysium titles separately from metadata and release listings.</p></div>
+                <div><label for="cache-releases">Elysium releases <span class="optional">seconds</span></label><input id="cache-releases" name="cacheReleases" type="number" min="0" max="86400" step="1" value="300" required aria-describedby="cache-help cache-releases-help"><p class="field-help" id="cache-releases-help">Default: 300 (5 minutes). Maximum: 86400 (24 hours). Caches file listings for matched titles.</p></div>
                 <div><label for="cache-hoster">1Fichier share links <span class="optional">seconds</span></label><input id="cache-hoster" name="cacheHoster" type="number" min="0" max="86400" step="1" value="1800" required aria-describedby="cache-help cache-hoster-help"><p class="field-help" id="cache-hoster-help">Default: 1800 (30 minutes). Maximum: 86400 (24 hours). Already-resolved Elysium links follow your playback policy instead.</p></div>
                 <div><label for="cache-playback">Optional provider / timed playback URLs <span class="optional">seconds</span></label><input id="cache-playback" name="cachePlayback" type="number" min="0" max="3600" step="1" value="60" required aria-describedby="cache-help cache-playback-help cache-playback-scope"><p class="field-help" id="cache-playback-help">Default: 60 (1 minute). Maximum: 3600 (1 hour). Longer durations may retain expired playback URLs.</p><p class="field-help" id="cache-playback-scope">Applies to optional providers; Elysium links use reuse mode.</p></div>
               </div>
               <button type="button" class="secondary" id="reset-cache-defaults">Restore cache defaults</button>
-              <p class="field-help">Saving a cache setting change clears your add-on caches. Server restarts and cache limits can also remove saved links. AIOStreams may cache its own results separately.</p>
+              <p class="field-help">Saving changes clears only affected caches; saving unchanged settings keeps them. Server restarts and cache limits can also remove saved links. AIOStreams may cache its own results separately.</p>
+              <div id="cache-actions" class="cache-actions" hidden>
+                <p class="field-help" id="cache-actions-help">Clear cached results for your saved configuration without saving this form. Your unsaved edits are kept.</p>
+                <div class="cache-action-buttons">
+                  <button type="button" class="secondary" id="clear-search-cache" aria-describedby="cache-actions-help">Clear search cache</button>
+                  <button type="button" class="secondary" id="clear-playback-cache" aria-describedby="cache-actions-help">Clear playback links</button>
+                </div>
+              </div>
             </div>
           </details>
           <fieldset id="create-password-fields">
@@ -143,6 +151,12 @@
         </div>
       </aside>
     </div>
+    <footer class="site-footer">
+      <a class="repository-link" href="https://github.com/nicpaesk/stremio-elysium-http" target="_blank" rel="noopener noreferrer" aria-label="View Elysium HTTP on GitHub (opens in a new tab)">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 .297C5.37.297 0 5.67 0 12.297c0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.043-1.61-4.043-1.61-.546-1.387-1.333-1.756-1.333-1.756-1.087-.744.083-.729.083-.729 1.205.084 1.838 1.237 1.838 1.237 1.07 1.835 2.809 1.305 3.495.998.108-.776.418-1.305.762-1.605-2.665-.3-5.467-1.334-5.467-5.931 0-1.31.469-2.381 1.236-3.221-.123-.303-.536-1.524.117-3.176 0 0 1.008-.322 3.301 1.23a11.52 11.52 0 0 1 3.003-.404c1.02.005 2.045.138 3.003.404 2.291-1.552 3.297-1.23 3.297-1.23.655 1.652.242 2.873.119 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.628-5.479 5.925.43.372.823 1.102.823 2.222 0 1.606-.015 2.898-.015 3.293 0 .322.216.694.825.576C20.565 22.092 24 17.597 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+        <span>GitHub repository</span>
+      </a>
+    </footer>
   </main>
   <dialog id="access-dialog" aria-labelledby="action-title" aria-describedby="action-description">
     <form id="action-form">

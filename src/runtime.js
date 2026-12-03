@@ -7,6 +7,7 @@ import { Semaphore, cancelled, timedOut, runWithContext, waitFor } from './work.
 import { PublicMetadataCache } from './public-metadata.js';
 import { AccountBackoff } from './backoff.js';
 import { PlaybackLinkCache } from './playback-cache.js';
+import { ScopedCache } from './scoped-cache.js';
 
 export function createRuntime(config = {}) {
   const settings = { ...loadRuntimeSettings(), ...config };
@@ -15,6 +16,7 @@ export function createRuntime(config = {}) {
   const cacheBudget = new CacheBudget(settings.cacheMaxMb * 1024 * 1024);
   const runtime = {
     cacheBudget,
+    lookupCache: new ScopedCache({ maxEntries: settings.privateCacheMaxEntries, budget: cacheBudget }),
     playbackLinkCache: new PlaybackLinkCache({ maxEntries: settings.playbackLinkCacheMaxEntries,
       budget: cacheBudget, checkIntervalMs: settings.playbackLinkCheckIntervalSeconds * 1000 }),
     publicMetadataCache: new PublicMetadataCache({ maxEntries: settings.publicMetadataCacheMaxEntries,

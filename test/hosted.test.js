@@ -11,7 +11,7 @@ import { AllDebrid } from '../src/alldebrid.js';
 
 const password = 'testing-password-one';
 const nextPassword = 'testing-password-two';
-const defaultCacheTtl = Object.freeze({ metadata: 3600, releases: 300, hoster: 1800, playback: 60 });
+const defaultCacheTtl = Object.freeze({ metadata: 3600, titles: 21600, releases: 300, hoster: 1800, playback: 60 });
 const details = { elysiumKey: 'els_user_one_secret', debridKey: 'debrid_one_secret', debridProvider: 'alldebrid', language: '', maxStreams: 30 };
 const tokenOf = result => new URL(result.manifestUrl).pathname.split('/')[1];
 const cookieOf = response => response.headers.get('set-cookie')?.split(';')[0];
@@ -423,11 +423,12 @@ test('logout during an awaited account check prevents a pending settings commit'
   let release, started;
   const begun = new Promise(resolve => { started = resolve; });
   const pending = new Promise(resolve => { release = resolve; });
+  const replacementKey = 'debrid_pending_verification';
   const f = await fixture(t, { verifyProfile: async settings => {
-    if (settings.language === 'French') { started(); await pending; }
+    if (settings.debridKey === replacementKey) { started(); await pending; }
   } });
   const { profile, cookie } = await f.create();
-  const saving = f.request('/api/profiles', 'PATCH', { uuid: profile.uuid, revision: profile.revision, language: 'French' }, cookie);
+  const saving = f.request('/api/profiles', 'PATCH', { uuid: profile.uuid, revision: profile.revision, debridKey: replacementKey, language: 'French' }, cookie);
   await begun;
   try { assert.equal((await f.request('/api/logout', 'POST', {}, cookie)).status, 200); }
   finally { release(); }
@@ -511,7 +512,7 @@ test('new profiles receive default cache durations and partial creation override
 
 test('custom cache durations including zero survive sign-in and partial saves without changing the manifest', async t => {
   const f = await fixture(t);
-  const cacheTtl = { metadata: 7200, releases: 0, hoster: 900, playback: 0 };
+  const cacheTtl = { metadata: 7200, titles: 21600, releases: 0, hoster: 900, playback: 0 };
   const created = await f.create({ ...details, cacheTtl });
   const { profile } = created;
   assert.deepEqual(profile.settings.cacheTtl, cacheTtl);
@@ -530,7 +531,8 @@ test('custom cache durations including zero survive sign-in and partial saves wi
   assert.deepEqual(saved.settings.cacheTtl, expected);
   assert.equal(saved.manifestUrl, profile.manifestUrl);
   assert.ok(saved.revision > profile.revision);
-  assert.deepEqual(f.verified.at(-1).cacheTtl, expected);
+  assert.equal(f.verified.length, 1, 'Changing cache policy must not reverify unchanged account credentials');
+  assert.deepEqual(f.verified.at(-1).cacheTtl, cacheTtl);
   // An unrelated preference change must not restore default cache durations.
   const unrelated = await f.request('/api/profiles', 'PATCH', {
     uuid: profile.uuid, revision: saved.revision, language: 'French',
@@ -544,13 +546,13 @@ test('custom cache durations including zero survive sign-in and partial saves wi
 
 test('cache-duration limits accept their upper bounds and invalid edits leave saved settings untouched', async t => {
   const f = await fixture(t);
-  const cacheTtl = { metadata: 86400, releases: 86400, hoster: 86400, playback: 3600 };
+  const cacheTtl = { metadata: 86400, titles: 86400, releases: 86400, hoster: 86400, playback: 3600 };
   const { profile, cookie } = await f.create({ ...details, cacheTtl });
   assert.deepEqual(profile.settings.cacheTtl, cacheTtl);
   const invalid = [
     null, [], '60', 60, true, { unknown: 60 },
-    { metadata: -1 }, { releases: -1 }, { hoster: -1 }, { playback: -1 },
-    { metadata: 86401 }, { releases: 86401 }, { hoster: 86401 }, { playback: 3601 },
+    { metadata: -1 }, { titles: -1 }, { releases: -1 }, { hoster: -1 }, { playback: -1 },
+    { metadata: 86401 }, { titles: 86401 }, { releases: 86401 }, { hoster: 86401 }, { playback: 3601 },
     { metadata: 1.5 }, { releases: '30' }, { hoster: true }, { playback: null },
     { playback: [] }, { metadata: {} },
   ];
@@ -573,7 +575,7 @@ test('long configured cache durations survive the hosted instance cache and acti
   // Control only the hosted instance clock. Recreating the add-on would discard
   // its still-valid inner cache and cause another upstream release request.
   const f = await fixture(t, { now: () => now });
-  const { profile, cookie } = await f.create({ ...details, cacheTtl: { metadata: 7200 } });
+  const { profile, cookie } = await f.create({ ...details, cacheTtl: { metadata: 7200, titles: 7200 } });
   const streamPath = `/${tokenOf(profile)}/stream/movie/tt0133093.json`;
   const requestStreams = async () => {
     const response = await f.request(streamPath);

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { createAddon } from '../src/addon.js';
 import { loadConfig } from '../src/config.js';
 import { PlaybackLinkCache } from '../src/playback-cache.js';
+import { ScopedCache } from '../src/scoped-cache.js';
 import { checkDirectLink } from '../src/playback-probe.js';
 import { ProfileStore, validateProfile } from '../src/profiles.js';
 import { createRuntime } from '../src/runtime.js';
@@ -86,6 +87,7 @@ async function hostedFixture(t, settings = [{}], { capacity = 100 } = {}) {
     elysiumKey: `els_mock_account_${index}`, debridProvider: 'none', playbackCacheMode: 'reuse', ...value,
   }), passwordHash));
   const runtime = createRuntime(config);
+  runtime.lookupCache = new ScopedCache({ now: upstream.now, budget: runtime.cacheBudget });
   runtime.playbackLinkCache = new PlaybackLinkCache({
     now: upstream.now, budget: runtime.cacheBudget, checkIntervalMs: 60000, checkLink: upstream.checkLink,
   });
@@ -185,19 +187,19 @@ test('shared direct-link retention survives eviction of a hosted add-on instance
   assert.equal(f.calls.probes, 1);
 });
 
-test('hosted installations sharing an account stay isolated, and a saved edit invalidates only its revision', async t => {
+test('hosted installations sharing an account stay isolated while unrelated edits retain direct playback', async t => {
   const f = await hostedFixture(t, [{ elysiumKey: 'els_mock_shared' }, { elysiumKey: 'els_mock_shared' }]);
   const first = await f.play(0), second = await f.play(1);
   assert.notEqual(first, second, 'Separate installation tokens must not share retained download links');
   await f.save(0, { language: 'French' });
   const edited = await f.play(0);
-  assert.notEqual(edited, first, 'Even an edit that leaves account credentials unchanged needs a fresh revision scope');
+  assert.equal(edited, first, 'A language edit must not regenerate an unchanged direct playback link');
   assert.equal(await f.play(1), second);
-  assert.equal(f.calls.downloads, 3);
+  assert.equal(f.calls.downloads, 2);
   assert.equal(f.calls.probes, 0);
 });
 
-test('shared cache scope separates credentials, installation tokens, revisions, and release IDs', async t => {
+test('direct cache scope separates Elysium accounts, installation tokens and releases but ignores unrelated revisions and provider keys', async t => {
   const f = upstreamFixture();
   const cache = new PlaybackLinkCache({ now: f.now, checkLink: f.checkLink });
   // A legacy profile with the historical 60-second default has no saved mode.
@@ -215,18 +217,21 @@ test('shared cache scope separates credentials, installation tokens, revisions, 
   assert.equal(await equivalent.play('10'), first);
   equivalent.dispose();
   assert.equal(f.calls.downloads, 1);
-  for (const change of [
-    { addonToken: 'b'.repeat(43) }, { elysiumKey: 'els_mock_different' },
-    { debridKey: 'mock_other_provider_key' }, { playbackCacheRevision: 2 },
-  ]) {
+  for (const change of [{ debridKey: 'mock_other_provider_key' }, { playbackCacheRevision: 2 }]) {
+    const addon = make(change);
+    assert.equal(await addon.play('10'), first);
+    addon.dispose();
+  }
+  assert.equal(f.calls.downloads, 1);
+  for (const change of [{ addonToken: 'b'.repeat(43) }, { elysiumKey: 'els_mock_different' }]) {
     const addon = make(change);
     assert.notEqual(await addon.play('10'), first);
     addon.dispose();
   }
-  assert.equal(f.calls.downloads, 5);
+  assert.equal(f.calls.downloads, 3);
   const differentRelease = make();
   assert.notEqual(await differentRelease.play('11'), first);
-  assert.equal(f.calls.downloads, 6);
+  assert.equal(f.calls.downloads, 4);
   assert.equal(f.calls.providers, 1);
   differentRelease.dispose();
 });

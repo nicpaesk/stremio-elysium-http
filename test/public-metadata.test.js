@@ -7,7 +7,7 @@ import { runWithContext } from '../src/work.js';
 
 const id = 'tt0133093';
 const otherId = 'tt0903747';
-const meta = (identifier = id, extra = {}) => ({ id: identifier, type: 'movie', name: 'Example Movie', videos: [{ id: `${identifier}:1:1`, title: 'Episode' }], ...extra });
+const meta = (identifier = id, extra = {}) => ({ id: identifier, type: 'movie', name: 'Example Movie', videos: [{ id: `${identifier}:1:1`, season: 1, episode: 1 }], ...extra });
 const deferred = () => {
   let resolve;
   const promise = new Promise(yes => { resolve = yes; });
@@ -29,10 +29,10 @@ test('different profiles share only the public Cinemeta fetch and receive indepe
   assert.equal(first.sharedPublicCache, true);
   const [a, b] = await Promise.all([first('movie', id), second('movie', id)]);
   assert.equal(calls, 1);
-  a.videos[0].title = 'mutated';
-  assert.equal(b.videos[0].title, 'Episode');
+  a.videos[0].episode = 99;
+  assert.equal(b.videos[0].episode, 1);
   const cached = await second('movie', id);
-  assert.equal(cached.videos[0].title, 'Episode');
+  assert.equal(cached.videos[0].episode, 1);
   assert.equal(calls, 1);
 });
 
@@ -141,8 +141,8 @@ test('entry count and public byte caps both limit retention', async () => {
   assert.equal(refetched, true);
   const budget = new CacheBudget(10000);
   const sized = new PublicMetadataCache({ maxBytes: 1200, budget });
-  await sized.load('movie', id, 1000, async () => meta(id, { description: 'x'.repeat(500) }));
-  await sized.load('movie', otherId, 1000, async () => meta(otherId, { description: 'x'.repeat(500) }));
+  await sized.load('movie', id, 1000, async () => meta(id, { name: 'x'.repeat(500) }));
+  await sized.load('movie', otherId, 1000, async () => meta(otherId, { name: 'x'.repeat(500) }));
   assert.equal(sized.size, 1);
   assert.ok(sized.bytes > 0 && sized.bytes <= 1200);
   assert.equal(budget.bytes, sized.bytes);
@@ -225,4 +225,52 @@ test('clearing during a fetch prevents a late result from repopulating either bu
   assert.equal(cache.size, 0);
   assert.equal(cache.bytes, 0);
   assert.equal(budget.bytes, 0);
+});
+
+test('a shared public fetch is retained only once for a hundred waiters', async () => {
+  const budget = new CacheBudget(100000);
+  const retain = budget.retain.bind(budget);
+  let writes = 0, fetches = 0;
+  budget.retain = (...args) => { writes++; return retain(...args); };
+  const cache = new PublicMetadataCache({ budget });
+  const gate = deferred();
+  const pending = Array.from({ length: 100 }, (_, index) => cache.load('movie', id, index < 50 ? 0 : 1000, () => {
+    fetches++; return gate.promise;
+  }));
+  gate.resolve(meta());
+  const values = await Promise.all(pending);
+  assert.equal(fetches, 1);
+  assert.equal(writes, 1);
+  assert.equal(cache.size, 1);
+  assert.equal(values.length, 100);
+  values[0].videos[0].episode = 99;
+  assert.equal(values[99].videos[0].episode, 1);
+});
+
+test('a rejected retention attempt is not retried by every shared waiter', async () => {
+  let writes = 0;
+  const cache = new PublicMetadataCache({ budget: {
+    maxBytes: 100000,
+    retain() { writes++; return false; },
+    release() {}, touch() {},
+  } });
+  const gate = deferred();
+  const pending = Array.from({ length: 100 }, () => cache.load('movie', id, 1000, () => gate.promise));
+  gate.resolve(meta());
+  await Promise.all(pending);
+  assert.equal(writes, 1);
+  assert.equal(cache.size, 0);
+  assert.equal(cache.bytes, 0);
+});
+
+test('new callers after clear cannot join or retain the old generation', async () => {
+  const cache = new PublicMetadataCache();
+  const oldGate = deferred();
+  const old = cache.load('movie', id, 1000, () => oldGate.promise);
+  cache.clear();
+  const fresh = await cache.load('movie', id, 1000, async () => meta(id, { name: 'fresh' }));
+  assert.equal(fresh.name, 'fresh');
+  oldGate.resolve(meta(id, { name: 'obsolete' }));
+  assert.equal((await old).name, 'obsolete');
+  assert.equal((await cache.load('movie', id, 1000, () => assert.fail('Expected new generation'))).name, 'fresh');
 });

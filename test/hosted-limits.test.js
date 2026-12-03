@@ -145,7 +145,21 @@ test('one runtime is shared with profile add-ons and wraps only actual search, p
   assert.equal(calls.length, 0);
   assert.equal((await f.request(`${base}/stream/movie/tt1234567.json`)).status, 200);
   assert.equal((await f.request(`${base}/play/alldebrid/1`)).status, 302);
-  assert.equal((await f.request('/api/profiles', { method: 'PATCH', cookie: f.cookies[0], body: { uuid: f.profiles[0].uuid, revision: f.profiles[0].revision, language: 'French' } })).status, 200);
+  const preferences = await f.request('/api/profiles', { method: 'PATCH', cookie: f.cookies[0], body: {
+    uuid: f.profiles[0].uuid, revision: f.profiles[0].revision, language: 'French',
+  } });
+  assert.equal(preferences.status, 200);
+  const edited = await preferences.json();
+  assert.deepEqual(calls.map(call => call.kind), ['search', 'play'], 'Unrelated preferences must not consume verification work');
+  const unchanged = await f.request('/api/profiles', { method: 'PATCH', cookie: f.cookies[0], body: {
+    uuid: edited.uuid, revision: edited.revision, language: 'French',
+  } });
+  assert.equal(unchanged.status, 200);
+  assert.equal((await unchanged.json()).revision, edited.revision);
+  assert.equal(calls.length, 2, 'A no-op save must not enter the runtime');
+  assert.equal((await f.request('/api/profiles', { method: 'PATCH', cookie: f.cookies[0], body: {
+    uuid: edited.uuid, revision: edited.revision, elysiumKey: 'els_limits_changed_key',
+  } })).status, 200);
   assert.deepEqual(calls, ['search', 'play', 'verify'].map(kind => ({ kind, scope: f.profiles[0].uuid, method: kind === 'verify' ? 'PATCH' : 'GET' })));
   assert.equal(dependencies.length, 1);
   assert.deepEqual(dependencies[0], { cacheBudget: runtime.cacheBudget, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState });
@@ -184,9 +198,15 @@ test('the dedicated verification cap remains bounded even when the process admit
   let verifying = 0;
   const f = await fixture(t, {
     config: { profileMaxConcurrent: 30, workMaxConcurrent: 64 },
-    verifyProfile: async () => { if (++verifying === 20) ready.resolve(); await release.promise; },
+    verifyProfile: async changed => {
+      assert.equal(changed.elysiumKey, 'els_limits_changed_key');
+      if (++verifying === 20) ready.resolve();
+      await release.promise;
+    },
   });
-  const patch = () => f.request('/api/profiles', { method: 'PATCH', cookie: f.cookies[0], body: { uuid: f.profiles[0].uuid, revision: f.profiles[0].revision, language: 'French' } });
+  const patch = () => f.request('/api/profiles', { method: 'PATCH', cookie: f.cookies[0], body: {
+    uuid: f.profiles[0].uuid, revision: f.profiles[0].revision, elysiumKey: 'els_limits_changed_key',
+  } });
   const pending = Array.from({ length: 20 }, patch);
   await ready.promise;
   try {
@@ -212,7 +232,9 @@ test('search, playback and verification deadlines abort upstream work without a 
   for (const [path, extra] of [
     [`${base}/stream/movie/tt1234567.json`, {}],
     [`${base}/play/alldebrid/1`, {}],
-    ['/api/profiles', { method: 'PATCH', cookie: f.cookies[0], body: { uuid: f.profiles[0].uuid, revision: f.profiles[0].revision, language: 'French' } }],
+    ['/api/profiles', { method: 'PATCH', cookie: f.cookies[0], body: {
+      uuid: f.profiles[0].uuid, revision: f.profiles[0].revision, debridKey: 'limits_changed_provider_key',
+    } }],
   ]) {
     const response = await f.request(path, extra);
     assert.equal(response.status, 503);
@@ -222,7 +244,7 @@ test('search, playback and verification deadlines abort upstream work without a 
   assert.equal(signals.length, 3);
   assert.ok(signals.every(signal => signal.aborted));
   assert.equal(f.store.getByUuid(f.profiles[0].uuid).revision, f.profiles[0].revision);
-  assert.equal(f.store.getByUuid(f.profiles[0].uuid).settings.language, '');
+  assert.equal(f.store.getByUuid(f.profiles[0].uuid).settings.debridKey, settings.debridKey);
 });
 
 test('a disconnected search aborts its upstream work and frees capacity for another profile', { timeout: 5000 }, async t => {

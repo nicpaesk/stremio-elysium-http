@@ -1,6 +1,7 @@
 // Operator limits apply to one Node process. Profile settings cannot raise them.
 export const runtimeSettings = Object.freeze({
   CACHE_MAX_MB: ['cacheMaxMb', 128, 0, 16384],
+  PRIVATE_CACHE_MAX_ENTRIES: ['privateCacheMaxEntries', 10000, 0, 100000],
   PLAYBACK_LINK_CACHE_MAX_ENTRIES: ['playbackLinkCacheMaxEntries', 10000, 0, 100000],
   PLAYBACK_LINK_CHECK_INTERVAL_SECONDS: ['playbackLinkCheckIntervalSeconds', 60, 10, 3600],
   PUBLIC_METADATA_CACHE_MAX_ENTRIES: ['publicMetadataCacheMaxEntries', 1000, 0, 100000],

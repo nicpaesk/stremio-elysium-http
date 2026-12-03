@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 const form = $('configuration-form');
 const names = { none: 'Elysium direct', alldebrid: 'AllDebrid', realdebrid: 'Real-Debrid', debridlink: 'Debrid-Link', premiumize: 'Premiumize', onefichier: '1Fichier Premium' };
-const cacheDefaults = Object.freeze({ metadata: 3600, releases: 300, hoster: 1800, playback: 60 });
+const cacheDefaults = Object.freeze({ metadata: 3600, titles: 21600, releases: 300, hoster: 1800, playback: 60 });
 const initialHash = new URLSearchParams(location.hash.slice(1));
 let managementToken = initialHash.get('manage') || '';
 let requestedUuid = initialHash.get('profile') || '';
@@ -13,8 +13,8 @@ let action = '';
 let pendingEmailConfirmation = false;
 let accountInputRevision = 0;
 const selectedProvider = () => form.elements.debridProvider.value;
-const buttons = ['save-button', 'login-button', 'claim-button', 'logout-button', 'rotate-button', 'password-button', 'delete-button', 'reload-button', 'confirm-action', 'cancel-action', 'new-setup-button', 'show-login-button', 'reset-cache-defaults'];
-const accessButtons = ['save-button', 'rotate-button', 'password-button', 'delete-button', 'reset-cache-defaults'];
+const buttons = ['save-button', 'login-button', 'claim-button', 'logout-button', 'rotate-button', 'password-button', 'delete-button', 'reload-button', 'confirm-action', 'cancel-action', 'new-setup-button', 'show-login-button', 'reset-cache-defaults', 'clear-search-cache', 'clear-playback-cache'];
+const accessButtons = ['save-button', 'rotate-button', 'password-button', 'delete-button', 'reset-cache-defaults', 'clear-search-cache', 'clear-playback-cache'];
 
 function status(message, kind = '') {
   $('status').textContent = message;
@@ -90,6 +90,7 @@ function view(mode) {
   $('account-nav').hidden = ['edit', 'claim'].includes(mode);
   $('signed-in-bar').hidden = mode !== 'edit';
   $('management-actions').hidden = mode !== 'edit';
+  $('cache-actions').hidden = mode !== 'edit';
   $('create-password-fields').hidden = mode !== 'create';
   $('create-password-fields').disabled = mode !== 'create';
   $('new-setup-button').classList.toggle('active', mode === 'create');
@@ -107,6 +108,7 @@ function clearProfile() {
   conflicted = false;
   $('reload-button').hidden = true;
   $('install-result').hidden = true;
+  $('cache-actions').hidden = true;
   $('before-install').hidden = false;
   $('manifest-url').value = '';
   $('profile-uuid').value = '';
@@ -220,6 +222,24 @@ $('reset-cache-defaults').addEventListener('click', () => {
   updatePlaybackCacheMode();
   status('Cache defaults restored in the form. Save the configuration to apply them.');
 });
+async function clearCache(cache) {
+  if (busy || conflicted || !profile || profile.legacy) return;
+  const currentProfile = profile;
+  setBusy(true);
+  status(cache === 'search' ? 'Clearing search cache…' : 'Clearing playback links…');
+  try {
+    const result = await api('/api/profiles/cache', 'POST', { uuid: currentProfile.uuid, revision: currentProfile.revision, cache });
+    if (profile !== currentProfile || result.uuid !== currentProfile.uuid || !Number.isSafeInteger(result.revision)
+      || result.revision <= currentProfile.revision) throw new Error('The cache response could not be verified. Reload your saved configuration before trying again.');
+    // This operation changes no settings. Do not repopulate the form: the user
+    // may have unsaved preferences or replacement credentials in its fields.
+    profile.revision = result.revision;
+    status(`${cache === 'search' ? 'Search cache' : 'Playback links'} cleared for your saved configuration. Unsaved form edits are preserved.`, 'success');
+  } catch (error) { handleError(error); }
+  finally { setBusy(false); }
+}
+$('clear-search-cache').addEventListener('click', () => clearCache('search'));
+$('clear-playback-cache').addEventListener('click', () => clearCache('playback'));
 for (const id of ['elysium-key', 'debrid-key']) {
   for (const event of ['input', 'change']) $(id).addEventListener(event, accountInputsChanged);
 }

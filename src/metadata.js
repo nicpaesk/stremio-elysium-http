@@ -4,6 +4,7 @@ import { AddonError } from './errors.js';
 import { createRequester, readJson } from './http.js';
 import { parseVideoId, metadataId } from './matching.js';
 import { normalizeAiometadataUrl, requestMetadataJson } from './metadata-url.js';
+import { compactMetadata } from './cache-data.js';
 
 const invalid = () => new AddonError('METADATA_INVALID_RESPONSE', 'The metadata source returned missing or conflicting title identifiers.');
 const numeric = value => /^[1-9]\d{0,11}$/.test(String(value)) ? String(value) : undefined;
@@ -29,7 +30,7 @@ export function validateMetadata(meta, type, id) {
   const requested = parseVideoId('movie', id);
   const identity = metadataIdentity(meta);
   if (!requested || !['imdbId', 'tmdbId', 'tvdbId'].some(key => requested[key] && identity[key] === requested[key])) throw invalid();
-  return { ...meta, name: meta.name.trim(), imdb_id: identity.imdbId, tmdb_id: identity.tmdbId, tvdb_id: identity.tvdbId };
+  return compactMetadata({ ...meta, name: meta.name.trim(), imdb_id: identity.imdbId, tmdb_id: identity.tmdbId, tvdb_id: identity.tvdbId });
 }
 
 function metaResources(manifest) {
@@ -54,7 +55,7 @@ export async function verifyMetadataManifest(value, { metadataRequest = requestM
   if (url) return validManifest(await metadataRequest(url));
 }
 
-export function createMetadataResolver(config, { fetchImpl, metadataRequest = requestMetadataJson, now = Date.now, cacheBudget, publicMetadataCache } = {}) {
+export function createMetadataResolver(config, { fetchImpl, metadataRequest = requestMetadataJson, now = Date.now, cacheBudget, publicMetadataCache, lookupCache, cacheScopes } = {}) {
   const url = normalizeAiometadataUrl(config.aiometadataUrl);
   const request = createRequester(fetchImpl);
   const metadataTtl = normalizeCacheTtl(config.cacheTtl).metadata * 1000;
@@ -68,7 +69,12 @@ export function createMetadataResolver(config, { fetchImpl, metadataRequest = re
       };
       return publicMetadataCache ? publicMetadataCache.load(type, id, metadataTtl, fetchMetadata) : fetchMetadata();
     }
-    const manifest = await manifestCache.load('manifest', () => verifyMetadataManifest(url, { metadataRequest }));
+    const fetchManifest = () => verifyMetadataManifest(url, { metadataRequest });
+    // The caller supplies the private configuration scope. Disposing this
+    // resolver must not discard shared capabilities needed by its replacement.
+    const manifest = lookupCache && typeof cacheScopes?.manifest === 'string'
+      ? await lookupCache.load(cacheScopes.manifest, 'manifest', metadataTtl, fetchManifest)
+      : await manifestCache.load('manifest', fetchManifest);
     if (!supports(manifest, type, id)) throw new AddonError('METADATA_ID_UNSUPPORTED', 'The configured metadata source does not support this type of identifier.');
     // Replace only the manifest filename, preserving the private configuration path.
     const endpoint = new URL(url);

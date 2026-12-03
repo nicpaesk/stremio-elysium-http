@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMetadataResolver, episodeIsConsistent, metadataIdentity, validateMetadata, verifyMetadataManifest } from '../src/metadata.js';
 import { parseVideoId } from '../src/matching.js';
+import { ScopedCache } from '../src/scoped-cache.js';
 
 const manifestUrl = 'https://metadata.example.org/private-profile-token/manifest.json';
 const manifest = { resources: [{ name: 'meta', types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb:', 'tvdb:'] }] };
@@ -109,4 +110,105 @@ test('configured episode verification accepts a unique mapped episode and reject
   assert.equal(episodeIsConsistent(metadata, video), true, 'Legacy Cinemeta behavior allows missing episode lists');
   assert.equal(episodeIsConsistent({ ...metadata, videos: [{ ...row, episode: 3 }] }, video), false);
   assert.equal(episodeIsConsistent({}, parseVideoId('movie', 'tmdb:1396'), { requireVideo: true }), true);
+});
+
+test('shared private manifest cache survives resolver disposal and stays isolated by scope', async () => {
+  const lookupCache = new ScopedCache();
+  let manifests = 0, metadataRequests = 0;
+  const make = scope => createMetadataResolver({ aiometadataUrl: manifestUrl }, {
+    lookupCache, cacheScopes: { manifest: scope },
+    metadataRequest: async url => {
+      if (url === manifestUrl) { manifests++; return manifest; }
+      metadataRequests++;
+      return { meta: metadata };
+    },
+  });
+  const first = make('private-source-a');
+  await first('series', 'tmdb:1396');
+  first.dispose();
+  const recreated = make('private-source-a');
+  await recreated('series', 'tmdb:1396');
+  assert.equal(manifests, 1);
+  assert.equal(metadataRequests, 2, 'The resolver shares only manifest capabilities; metadata retention belongs to its caller');
+  const other = make('private-source-b');
+  await other('series', 'tmdb:1396');
+  assert.equal(manifests, 2);
+  lookupCache.clearScope('private-source-a');
+  await recreated('series', 'tmdb:1396');
+  await other('series', 'tmdb:1396');
+  assert.equal(manifests, 3, 'Invalidating one scope must leave the other manifest available');
+  recreated.dispose();
+  other.dispose();
+  lookupCache.clear();
+});
+
+test('shared manifest freshness uses the original fetch time and each caller metadata TTL', async () => {
+  let now = 0, manifests = 0;
+  const lookupCache = new ScopedCache({ now: () => now });
+  const make = seconds => createMetadataResolver({ aiometadataUrl: manifestUrl, cacheTtl: { metadata: seconds } }, {
+    lookupCache, cacheScopes: { manifest: 'private-source' }, now: () => now,
+    metadataRequest: async url => {
+      if (url === manifestUrl) { manifests++; return manifest; }
+      return { meta: metadata };
+    },
+  });
+  const long = make(10), short = make(2);
+  await long('series', 'tmdb:1396');
+  now = 1999;
+  await short('series', 'tmdb:1396');
+  assert.equal(manifests, 1);
+  now = 2000;
+  await short('series', 'tmdb:1396');
+  assert.equal(manifests, 2);
+  now = 11999;
+  await long('series', 'tmdb:1396');
+  assert.equal(manifests, 2);
+  now = 12000;
+  await long('series', 'tmdb:1396');
+  assert.equal(manifests, 3);
+});
+
+test('zero-TTL shared manifests coalesce in flight but retain nothing after completion', async () => {
+  const lookupCache = new ScopedCache();
+  let manifests = 0, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const make = () => createMetadataResolver({ aiometadataUrl: manifestUrl, cacheTtl: { metadata: 0 } }, {
+    lookupCache, cacheScopes: { manifest: 'zero-ttl-source' },
+    metadataRequest: async url => {
+      if (url === manifestUrl) { manifests++; await pending; return manifest; }
+      return { meta: metadata };
+    },
+  });
+  const first = make(), second = make();
+  const results = Promise.all([first('series', 'tmdb:1396'), second('series', 'tmdb:1396')]);
+  release();
+  await results;
+  assert.equal(manifests, 1);
+  assert.equal(lookupCache.size, 0);
+  await second('series', 'tmdb:1396');
+  assert.equal(manifests, 2);
+  assert.equal(lookupCache.size, 0);
+});
+
+test('invalid shared manifests are not retained and never trigger a metadata fallback', async () => {
+  const lookupCache = new ScopedCache();
+  let manifests = 0, metadataRequests = 0;
+  const resolver = createMetadataResolver({ aiometadataUrl: manifestUrl }, {
+    lookupCache, cacheScopes: { manifest: 'invalid-source' },
+    fetchImpl: async () => assert.fail('Private metadata must not fall back to Cinemeta'),
+    metadataRequest: async url => {
+      if (url === manifestUrl) {
+        manifests++;
+        return manifests === 1 ? { resources: ['stream'], types: ['series'] } : manifest;
+      }
+      metadataRequests++;
+      return { meta: metadata };
+    },
+  });
+  await assert.rejects(resolver('series', 'tmdb:1396'), { code: 'METADATA_MANIFEST_INVALID' });
+  assert.equal(lookupCache.size, 0);
+  assert.equal(metadataRequests, 0);
+  await resolver('series', 'tmdb:1396');
+  assert.equal(manifests, 2);
+  assert.equal(metadataRequests, 1);
 });

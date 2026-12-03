@@ -4,7 +4,9 @@ A self-hosted add-on for Stremio, Nuvio and AIOStreams. Each user connects their
 
 **Optional, experimental providers:** AllDebrid, Real-Debrid, Debrid-Link, Premiumize, and 1Fichier Premium. Enable one only to resolve ordinary share links; no extra provider account is needed for Elysium direct mode. This is an independent integration, not an official service.
 
-Elysium download URLs are reused by default. On later `/play` requests, cached URLs are checked with `HEAD` at most once per minute by default; fresh URLs are not probed. A `404` or `410` triggers one regeneration; other outcomes (including `403`, `429` or timeouts) retain the URL. No video is fetched or proxied. The add-on cannot detect player failures unless playback returns through `/play`. **Advanced → caching** can instead set a fixed duration; optional-provider URLs always use that duration. Saving settings invalidates that profile’s cached links. Old profiles using the 60-second default move to reuse; custom durations stay fixed.
+Elysium download URLs are reused by default. On later `/play` requests, cached URLs are checked with `HEAD` at most once per minute by default; fresh URLs are not probed. A `404` or `410` triggers one regeneration; other outcomes (including `403`, `429` or timeouts) retain the URL. The add-on cannot detect player failures unless playback returns through `/play`. **Advanced → caching** can instead set a fixed duration; optional-provider URLs always use that duration. Old profiles using the 60-second default move to reuse; custom durations stay fixed.
+
+Metadata, title matches and release lists refresh independently (defaults: 1 hour, 6 hours and 5 minutes). Unchanged saves do nothing; edits invalidate only affected data. **Advanced → caching** also lets you clear search results or playback links explicitly. Caches survive idle profile eviction, but not an app restart; retained entries remain subject to capacity limits.
 
 ## Self-host without Docker
 
@@ -76,7 +78,7 @@ npm start
 
 For Docker, restart with `docker compose up --build -d` instead. Preserve `.env` and the data volume; **never use `docker compose down -v` for an upgrade**. Do not rerun initialization or replace the encryption key.
 
-[`.env.example`](.env.example) lists the cache, capacity and timeout controls. Edit your existing `.env` and restart to apply changes. Public Cinemeta cache size is controlled by `PUBLIC_METADATA_CACHE_MAX_ENTRIES` and `PUBLIC_METADATA_CACHE_MAX_MB`. Cache limits concern lookup data and URLs, not video buffering or a hard limit on total RAM. Load-test your host before serving 1,000 active users.
+[`.env.example`](.env.example) lists the cache, capacity and timeout controls. Edit your existing `.env` and restart to apply changes. `PRIVATE_CACHE_MAX_ENTRIES` bounds private lookup entries across all profiles (default 10,000); public Cinemeta has separate `PUBLIC_METADATA_CACHE_MAX_ENTRIES` and `PUBLIC_METADATA_CACHE_MAX_MB` limits. All data caches also share `CACHE_MAX_MB`. These limits concern lookup data and URLs, not video buffering or a hard limit on total RAM. Load-test your host before serving 1,000 active users.
 
 `GET /health` checks that the app is running. `npm run check` runs offline checks. To test a deployed profile, set its private URL as `SMOKE_MANIFEST_URL` in `.env` and run `npm run smoke`; adding `-- --resolve` unlocks one stream and can consume provider quota.
 

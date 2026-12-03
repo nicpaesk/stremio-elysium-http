@@ -69,12 +69,12 @@ test('hosted profile eviction retains the provider job and a retry resumes witho
   assert.equal(f.runtime.jobRegistry.entries.size, 0);
 });
 
-test('active profiles retain completed data caches until later idle eviction', async t => {
-  let unlock, markStarted;
+test('active profiles retain completed lookup data through later idle eviction', async t => {
+  let unlock, markStarted, downloads = 0;
   const waiting = new Promise(resolve => { unlock = resolve; });
   const started = new Promise(resolve => { markStarted = resolve; });
   const f = await hosted(t, (config, shared) => createAddon(config, { ...shared,
-    elysium: { hosterLink: async () => { markStarted(); await waiting; return 'https://1fichier.com/?test-source'; } },
+    elysium: { hosterLink: async () => { downloads++; markStarted(); await waiting; return 'https://1fichier.com/?test-source'; } },
     debrid: { resolve: async () => ({ filename: 'video.mkv', url: 'https://media.example/video.mkv' }) },
   }));
   const playing = f.request(0, 'play/alldebrid/1');
@@ -85,9 +85,14 @@ test('active profiles retain completed data caches until later idle eviction', a
   const response = await playing;
   assert.equal(response.status, 302);
   await response.text();
-  assert.ok(f.runtime.cacheBudget.bytes > 0);
+  const retainedBytes = f.runtime.cacheBudget.bytes;
+  assert.ok(retainedBytes > 0);
   const evictIdle = await f.request(1, 'manifest.json');
   assert.equal(evictIdle.status, 200);
   await evictIdle.json();
-  assert.equal(f.runtime.cacheBudget.bytes, 0);
+  assert.equal(f.runtime.cacheBudget.bytes, retainedBytes);
+  const cached = await f.request(0, 'play/alldebrid/1');
+  assert.equal(cached.status, 302);
+  await cached.text();
+  assert.equal(downloads, 1);
 });
