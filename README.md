@@ -80,15 +80,6 @@ For Docker, restart with `docker compose up --build -d` instead. Preserve `.env`
 
 For a personal installation without the configuration website, use `APP_MODE=single` and the account fields in `.env.example`. Generate `ADDON_TOKEN` with `openssl rand -hex 32`, then install `PUBLIC_BASE_URL/<ADDON_TOKEN>/manifest.json`.
 
-## Before relying on playback
-
-**Live-test all five providers: AllDebrid, Real-Debrid, Debrid-Link, Premiumize and 1Fichier Premium. Test a movie, an episode, seeking, and pause/resume in your actual player. These checks are still outstanding; passing API authentication or offline tests does not establish playback compatibility.**
-
-- Provider requests originate from the server, while the player normally downloads directly. Datacenter/IP restrictions and current 1Fichier support can prevent playback even with valid premium accounts.
-- **Prefer debrid while direct 1Fichier remains experimental.** [API flood/IP locks have been reported](https://github.com/rclone/rclone/issues/8331#issuecomment-3821903743); this does not prove that repeated seeks on an existing media URL are throttled. Test rapid seeks, sustained playback and resume on your intended network.
-- Elysium’s download endpoint records a download. Player preloading can trigger resolution before you press Play. Stopping this add-on does not revoke media URLs already issued by a provider.
-- If settings appear stale, refresh the player/AIOStreams cache too. Restarting this app loses its in-memory caches and pending-job records, but preserves saved profiles.
-
 ## License
 
 [MIT](LICENSE). Node.js and the Docker base image retain their own licenses and third-party notices.

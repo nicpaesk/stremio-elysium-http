@@ -70,8 +70,6 @@ function view(mode) {
   $('show-login-button').classList.toggle('active', mode === 'login');
   $('new-setup-button').setAttribute('aria-pressed', String(mode === 'create'));
   $('show-login-button').setAttribute('aria-pressed', String(mode === 'login'));
-  $('form-title').textContent = { create: 'Make it yours', login: 'Welcome back', edit: 'Manage your setup', claim: 'Upgrade your access' }[mode];
-  $('mode-badge').textContent = { create: 'Personal setup', login: 'Saved configuration', edit: 'Signed in', claim: 'Existing setup' }[mode];
   $('save-button').textContent = mode === 'edit' ? 'Save changes' : 'Create my install link';
   updateKeyFields();
   updateMetadataField();
