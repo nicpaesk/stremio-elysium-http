@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+*.key
+node_modules/
+coverage/
+.cache/
+*.log

@@ -1,0 +1,13 @@
+services:
+  addon:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:7000:7000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 7000
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]

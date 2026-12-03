@@ -1,0 +1,67 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+import { AddonError } from './errors.js';
+import { createRequester, httpUrl } from './http.js';
+import { Cache } from './cache.js';
+
+const MESSAGES = {
+  AUTH_MISSING_APIKEY: 'Set your AllDebrid API key.', AUTH_BAD_APIKEY: 'The AllDebrid API key is invalid.',
+  AUTH_BLOCKED: 'AllDebrid requires confirmation of this connection. Check your AllDebrid account email.',
+  NO_SERVER: 'AllDebrid does not allow this server IP. Run the add-on on an allowed connection.',
+  MUST_BE_PREMIUM: 'AllDebrid premium is required for this link.',
+  LINK_DOWN: 'This file is no longer available.', LINK_PASS_PROTECTED: 'This file requires a password.',
+  LINK_HOST_UNAVAILABLE: 'The file host is temporarily unavailable through AllDebrid.',
+  LINK_HOST_LIMIT_REACHED: 'The AllDebrid limit for this file host has been reached.',
+  LINK_TOO_MANY_DOWNLOADS: 'AllDebrid has too many active downloads.',
+  LINK_TEMPORARY_UNAVAILABLE: 'This link is temporarily unavailable.',
+};
+
+export class AllDebrid {
+  constructor(apiKey, { fetchImpl, wait = sleep, now = Date.now, delayedWaitMs = 25000 } = {}) {
+    this.request = createRequester(fetchImpl);
+    this.apiKey = apiKey;
+    this.wait = wait;
+    this.now = now;
+    this.delayedWaitMs = delayedWaitMs;
+    this.delayed = new Cache(30 * 60 * 1000, 100, now);
+  }
+  async call(path, params) {
+    const response = await this.request(`https://api.alldebrid.com/v4/${path}`, {
+      method: params ? 'POST' : 'GET',
+      headers: { Authorization: `Bearer ${this.apiKey}`, Accept: 'application/json', ...(params ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}) },
+      ...(params ? { body: new URLSearchParams(params) } : {}),
+    });
+    let payload;
+    try { payload = await response.json(); }
+    catch { throw new AddonError('ALLDEBRID_INVALID_RESPONSE', `AllDebrid returned HTTP ${response.status} with an invalid response.`); }
+    if (!response.ok || payload.status !== 'success') {
+      const code = Object.hasOwn(MESSAGES, payload.error?.code || '') ? payload.error.code : null;
+      // Do not reflect upstream error messages: they can contain URLs or credentials.
+      throw new AddonError(code ? `ALLDEBRID_${code}` : 'ALLDEBRID_ERROR', code ? MESSAGES[code] : 'AllDebrid could not process the request.', response.status === 429 ? 503 : 502);
+    }
+    if (!payload.data || typeof payload.data !== 'object') throw new AddonError('ALLDEBRID_INVALID_RESPONSE', 'AllDebrid returned an invalid response.');
+    return payload.data;
+  }
+  async resolve(link, cacheKey) {
+    let data = this.delayed.get(cacheKey);
+    if (!data) {
+      data = await this.call('link/unlock', { link });
+      if (data.delayed) this.delayed.set(cacheKey, data);
+    }
+    if (data.delayed) {
+      const deadline = this.now() + this.delayedWaitMs;
+      while (this.now() + 5000 <= deadline) {
+        await this.wait(5000);
+        const status = await this.call('link/delayed', { id: data.delayed });
+        if (status.status === 2) { data = { ...data, ...status }; this.delayed.delete(cacheKey); break; }
+        if (status.status !== 1) {
+          this.delayed.delete(cacheKey);
+          throw new AddonError('ALLDEBRID_DELAYED_FAILED', 'AllDebrid could not prepare this file.');
+        }
+      }
+      if (data.status !== 2) throw new AddonError('ALLDEBRID_PREPARING', 'AllDebrid is still preparing the file. Try the stream again shortly.', 503);
+    }
+    const target = httpUrl(data.link);
+    if (!target) throw new AddonError('ALLDEBRID_INVALID_LINK', 'AllDebrid did not return a playable HTTP link.');
+    return { url: target.href, filename: data.filename || '', size: data.filesize };
+  }
+}

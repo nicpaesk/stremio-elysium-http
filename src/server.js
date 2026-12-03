@@ -1,0 +1,67 @@
+import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { createAddon } from './addon.js';
+import { loadConfig } from './config.js';
+import { publicError } from './errors.js';
+
+function tokenMatches(actual, expected) {
+  const a = Buffer.from(actual || '');
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function createServer(config, { addon = createAddon(config), logger = console } = {}) {
+  return http.createServer({ requestTimeout: 60000, headersTimeout: 10000, maxHeaderSize: 16384 }, async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const send = (status, data) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(req.method === 'HEAD' ? undefined : JSON.stringify(data));
+    };
+    if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+    if (!['GET', 'HEAD'].includes(req.method)) { res.setHeader('Allow', 'GET, HEAD, OPTIONS'); return send(405, { error: 'Method not allowed' }); }
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      if (url.pathname === '/health') return send(200, { status: 'ok' });
+      if (url.pathname === '/') return send(200, { name: 'Elysium HTTP · AllDebrid', installation: 'Use /<ADDON_TOKEN>/manifest.json as the Stremio add-on URL.' });
+      const parts = url.pathname.split('/').slice(1).map(decodeURIComponent);
+      if (!tokenMatches(parts.shift(), config.addonToken)) return send(404, { error: 'Not found' });
+      if (parts.length === 1 && parts[0] === 'manifest.json') return send(200, addon.manifest);
+      if (parts.length === 3 && parts[0] === 'stream' && parts[2].endsWith('.json')) {
+        if (req.method === 'HEAD') return send(200, {});
+        return send(200, await addon.streams(parts[1], parts[2].slice(0, -5)));
+      }
+      if (parts.length === 2 && parts[0] === 'play' && /^[1-9]\d{0,14}$/.test(parts[1])) {
+        // A preflight HEAD must not consume an Elysium download or AllDebrid unlock.
+        if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
+        const target = await addon.play(parts[1]);
+        res.writeHead(302, { Location: target });
+        return res.end();
+      }
+      return send(404, { error: 'Not found' });
+    } catch (error) {
+      if (error instanceof URIError) return send(400, { error: 'Malformed URL' });
+      const safe = publicError(error);
+      logger.error(`[addon] ${safe.code}`); // No request URLs, upstream messages, API keys, or signed links.
+      if (safe.status === 503) res.setHeader('Retry-After', '10');
+      return send(safe.status, { streams: [], error: { code: safe.code, message: safe.message }, cacheMaxAge: 0 });
+    }
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const config = loadConfig();
+    const server = createServer(config);
+    server.listen(config.port, config.host, () => console.log(`Elysium HTTP add-on listening on port ${config.port}. See README for the private installation URL.`));
+    for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => server.close(() => process.exit(0)));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

@@ -1,0 +1,83 @@
+import { Cache } from './cache.js';
+import { AddonError } from './errors.js';
+import { Elysium } from './elysium.js';
+import { AllDebrid } from './alldebrid.js';
+import { createRequester, readJson } from './http.js';
+import { parseVideoId, matchTitles, usableRelease, isVideo } from './matching.js';
+
+export const manifest = {
+  id: 'org.nicpaesk.elysium.http', version: '0.1.0', name: 'Elysium HTTP · AllDebrid',
+  description: 'HTTP streams from Elysium, resolved through your AllDebrid account.',
+  resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
+  types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],
+  behaviorHints: { p2p: false },
+};
+
+const values = value => Array.isArray(value) ? value.join(', ') : typeof value === 'string' ? value : '';
+const qualityRank = release => Number(`${release.quality} ${release.file_name}`.match(/(2160|1080|720|480)p/i)?.[1] || 0);
+
+export function createAddon(config, { fetchImpl, elysium, alldebrid, metadata } = {}) {
+  const request = createRequester(fetchImpl);
+  elysium ||= new Elysium(config.elysiumKey, { fetchImpl, language: config.language });
+  alldebrid ||= new AllDebrid(config.alldebridKey, { fetchImpl });
+  const metaCache = new Cache(60 * 60 * 1000);
+  const releaseCache = new Cache(5 * 60 * 1000);
+  const playbackCache = new Cache(60 * 1000, 100);
+  const hosterCache = new Cache(30 * 60 * 1000, 100);
+  metadata ||= async (type, imdbId) => {
+    const data = await readJson(await request(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`), 'CINEMETA');
+    if (!data.meta?.name || (data.meta.imdb_id || data.meta.id) !== imdbId) throw new AddonError('CINEMETA_INVALID_RESPONSE', 'Cinemeta returned invalid title metadata.');
+    return data.meta;
+  };
+
+  async function streams(type, id) {
+    const video = parseVideoId(type, id);
+    if (!video) return { streams: [], cacheMaxAge: 0 };
+    const releases = await releaseCache.load(`${type}:${video.imdbId}`, async () => {
+      const meta = await metaCache.load(`${type}:${video.imdbId}`, () => metadata(type, video.imdbId));
+      const results = await elysium.searchTitles(meta.name, video.apiType);
+      const titles = matchTitles(results, meta, video);
+      const rows = new Map();
+      // Sequential requests respect upstream limits and avoid a fan-out for ambiguous names.
+      for (const title of titles) {
+        for (const release of await elysium.releases(title.id, video.apiType)) {
+          if (release.title?.id === title.id) rows.set(release.id, release);
+        }
+      }
+      return { rows: [...rows.values()], titleIds: new Set(titles.map(title => title.id)) };
+    });
+    const matching = releases.rows
+      .filter(release => usableRelease(release, video, releases.titleIds))
+      .sort((a, b) => qualityRank(b) - qualityRank(a) || b.id - a.id)
+      .slice(0, config.maxStreams);
+    return {
+      streams: matching.map(release => {
+        const quality = release.quality || 'HTTP';
+        const language = values(release.language);
+        const subs = values(release.subtitles);
+        const size = Number(release.size_bytes);
+        const description = [release.file_name, language && `Audio: ${language}`, subs && `Subs: ${subs}`, size > 0 && `${(size / 1024 ** 3).toFixed(2)} GiB`].filter(Boolean).join('\n');
+        return {
+          name: `Elysium · AD\n${quality}`, title: description, description,
+          url: `${config.publicBaseUrl}/${config.addonToken}/play/${release.id}`,
+          behaviorHints: {
+            notWebReady: true, filename: release.file_name,
+            ...(Number.isSafeInteger(size) && size > 0 ? { videoSize: size } : {}),
+            bingeGroup: `elysium-ad-${quality}-${language}`,
+          },
+        };
+      }),
+      cacheMaxAge: 0, // Personal responses and playback URLs must not be shared by intermediary caches.
+    };
+  }
+
+  async function play(id) {
+    return playbackCache.load(id, async () => {
+      const hoster = await hosterCache.load(id, () => elysium.hosterLink(id));
+      const result = await alldebrid.resolve(hoster, id);
+      if (!isVideo(result.filename)) throw new AddonError('UNSUPPORTED_FILE', 'This release is not a directly playable video file. Archives and season packs are not supported.');
+      return result.url;
+    });
+  }
+  return { manifest, streams, play };
+}

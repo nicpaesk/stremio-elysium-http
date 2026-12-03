@@ -1,0 +1,113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createAddon } from '../src/addon.js';
+import { createServer } from '../src/server.js';
+import { loadConfig } from '../src/config.js';
+import { Cache } from '../src/cache.js';
+
+const config = { addonToken: 'a'.repeat(64), publicBaseUrl: 'http://localhost:7000', maxStreams: 30, elysiumKey: 'secret-e', alldebridKey: 'secret-ad' };
+function fixture() {
+  const calls = { titles: 0, releases: 0, hoster: 0, unlock: 0 };
+  const addon = createAddon(config, {
+    metadata: async () => ({ name: 'Example Show', moviedb_id: 42 }),
+    elysium: {
+      searchTitles: async () => { calls.titles++; return [{ id: 1, title: 'Localized Show', type: 'tv', tmdb_id: 42 }]; },
+      releases: async () => { calls.releases++; return [
+        { id: 10, title: { id: 1, type: 'tv' }, file_name: 'Show.S01E01.1080p', quality: 'WEB 1080p', size_bytes: 1073741824, language: ['French'] },
+        { id: 11, title: { id: 1, type: 'tv' }, file_name: 'Show.S01E02.720p', quality: 'WEB 720p' },
+        { id: 12, title: { id: 1, type: 'tv' }, file_name: 'Show.S01.Complete.zip' },
+        { id: 13, title: { id: 99, type: 'tv' }, file_name: 'Wrong.S01E01.mkv' },
+      ]; },
+      hosterLink: async () => { calls.hoster++; return 'https://1fichier.com/?private'; },
+    },
+    alldebrid: { resolve: async () => { calls.unlock++; return { url: 'https://cdn.example/video.mkv', filename: 'video.mkv' }; } },
+  });
+  return { addon, calls };
+}
+
+test('lists matched episodes without unlocking, reuses title results across episodes', async () => {
+  const { addon, calls } = fixture();
+  const first = await addon.streams('series', 'tt0903747:1:1');
+  assert.equal(first.streams.length, 1);
+  assert.equal(first.streams[0].url, `${config.publicBaseUrl}/${config.addonToken}/play/10`);
+  assert.equal(first.streams[0].behaviorHints.notWebReady, true);
+  assert.equal(first.streams[0].behaviorHints.videoSize, 1073741824);
+  assert.match(first.streams[0].title, /French/);
+  assert.ok(!JSON.stringify(first).includes('secret-e'));
+  assert.ok(!JSON.stringify(first).includes('1fichier'));
+  assert.equal((await addon.streams('series', 'tt0903747:1:2')).streams.length, 1);
+  assert.deepEqual(calls, { titles: 1, releases: 1, hoster: 0, unlock: 0 });
+});
+
+test('invalid IDs never call upstream services', async () => {
+  const { addon, calls } = fixture();
+  assert.deepEqual((await addon.streams('movie', '../me')).streams, []);
+  assert.deepEqual(calls, { titles: 0, releases: 0, hoster: 0, unlock: 0 });
+});
+
+test('concurrent playback resolves once and uses a short-lived URL cache', async () => {
+  const { addon, calls } = fixture();
+  const links = await Promise.all([addon.play('10'), addon.play('10')]);
+  assert.equal(links[0], links[1]);
+  assert.equal(calls.hoster, 1); assert.equal(calls.unlock, 1);
+});
+
+test('rejects archive filenames returned by AllDebrid', async () => {
+  const addon = createAddon(config, { elysium: { hosterLink: async () => 'https://1fichier.com/?x' }, alldebrid: { resolve: async () => ({ url: 'https://cdn.example/pack.zip', filename: 'pack.zip' }) } });
+  await assert.rejects(addon.play('10'), { code: 'UNSUPPORTED_FILE' });
+});
+
+test('cache expires and retries failed requests', async () => {
+  let now = 0, attempts = 0;
+  const cache = new Cache(100, 2, () => now);
+  cache.set('a', 1); now = 101;
+  assert.equal(cache.get('a'), undefined);
+  await assert.rejects(cache.load('b', async () => { attempts++; throw new Error('test'); }));
+  assert.equal(await cache.load('b', async () => { attempts++; return 2; }), 2);
+  assert.equal(attempts, 2);
+  cache.set('c', 3); cache.set('d', 4); assert.equal(cache.get('b'), undefined);
+});
+
+test('HTTP integration: manifest, stream, CORS, token gate, HEAD and playback redirect', async t => {
+  const { addon, calls } = fixture();
+  const server = createServer(config, { addon });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  assert.equal((await fetch(`${origin}/manifest.json`)).status, 404);
+  assert.equal((await fetch(`${origin}/wrong/manifest.json`)).status, 404);
+  const manifest = await fetch(`${origin}/${config.addonToken}/manifest.json`);
+  assert.equal(manifest.status, 200);
+  assert.equal(manifest.headers.get('access-control-allow-origin'), '*');
+  assert.equal(manifest.headers.get('cache-control'), 'private, no-store');
+  assert.equal((await manifest.json()).resources[0].name, 'stream');
+  const streams = await fetch(`${origin}/${config.addonToken}/stream/series/tt0903747%3A1%3A1.json`);
+  assert.equal((await streams.json()).streams.length, 1);
+  const playUrl = `${origin}/${config.addonToken}/play/10`;
+  assert.equal((await fetch(playUrl, { method: 'OPTIONS' })).status, 204);
+  assert.equal((await fetch(playUrl, { method: 'HEAD' })).status, 200);
+  assert.equal(calls.unlock, 0);
+  const playback = await fetch(playUrl, { redirect: 'manual' });
+  assert.equal(playback.status, 302);
+  assert.equal(playback.headers.get('location'), 'https://cdn.example/video.mkv');
+  assert.equal((await fetch(playUrl, { method: 'POST' })).status, 405);
+});
+
+test('HTTP errors and logs never expose raw provider errors', async t => {
+  const logs = [];
+  const server = createServer(config, { addon: { streams: async () => { throw new Error('TOP_SECRET_KEY'); } }, logger: { error: x => logs.push(x) } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/${config.addonToken}/stream/movie/tt0133093.json`);
+  assert.equal(res.status, 500);
+  assert.ok(!(await res.text()).includes('TOP_SECRET'));
+  assert.deepEqual(logs, ['[addon] INTERNAL_ERROR']);
+});
+
+test('configuration requires secrets, a strong install token, and a valid origin', () => {
+  const env = { ELYSIUM_API_KEY: 'test', ALLDEBRID_API_KEY: 'test', ADDON_TOKEN: 'a'.repeat(64) };
+  assert.equal(loadConfig(env).port, 7000);
+  assert.throws(() => loadConfig({ ...env, ADDON_TOKEN: 'short' }));
+  assert.throws(() => loadConfig({ ...env, PUBLIC_BASE_URL: 'https://user:pass@example.com' }));
+  assert.throws(() => loadConfig({ ...env, ALLDEBRID_API_KEY: '' }));
+});
