@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from '../src/server.js';
 import { createAddon, manifest } from '../src/addon.js';
 import { ProfileStore } from '../src/profiles.js';
+import { AllDebrid } from '../src/alldebrid.js';
 
 const password = 'testing-password-one';
 const nextPassword = 'testing-password-two';
@@ -303,6 +304,94 @@ test('failed account verification does not create access or expose upstream secr
   assert.equal(res.headers.get('set-cookie'), null);
   assert.ok(!(await res.text()).includes('UPSTREAM_SECRET'));
   assert.deepEqual(f.logs, ['[addon] INTERNAL_ERROR']);
+});
+
+test('AllDebrid approval blocks profile creation without saving credentials and explicit retry creates one session', async t => {
+  let store, approved = false, checks = 0;
+  const rawMessage = `${details.elysiumKey} ${details.debridKey} ${password} https://1fichier.com/?private-file`;
+  const f = await fixture(t, config => ({
+    store: store = new ProfileStore(config),
+    verifyProfile: settings => new AllDebrid(settings.debridKey, { fetchImpl: async () => {
+      checks++;
+      return approved
+        ? Response.json({ status: 'success', data: { user: {} } })
+        : Response.json({ status: 'error', error: { code: 'AUTH_BLOCKED', message: rawMessage } }, { status: 403 });
+    } }).checkAccount(),
+  }));
+  const body = { ...details, password, remember: true };
+  const blocked = await f.request('/api/profiles', 'POST', body);
+  assert.equal(blocked.status, 502);
+  assert.equal(blocked.headers.get('set-cookie'), null);
+  const failure = await blocked.json();
+  assert.equal(failure.error.code, 'ALLDEBRID_AUTH_BLOCKED');
+  assert.match(failure.error.message, /email/i);
+  for (const secret of [details.elysiumKey, details.debridKey, password, 'private-file']) {
+    assert.ok(!JSON.stringify(failure).includes(secret));
+    assert.ok(!JSON.stringify(f.logs).includes(secret));
+  }
+  assert.equal(checks, 1);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM profiles').get().count, 0);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM profile_sessions').get().count, 0);
+
+  approved = true;
+  const retried = await f.request('/api/profiles', 'POST', body);
+  assert.equal(retried.status, 201);
+  const cookie = cookieOf(retried), profile = await retried.json();
+  assert.ok(cookie);
+  assertPrivate(profile);
+  assert.equal(checks, 2);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM profiles').get().count, 1);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM profile_sessions').get().count, 1);
+  const session = await f.session(cookie, profile.uuid);
+  assert.equal(session.status, 200);
+  assert.equal((await session.json()).manifestUrl, profile.manifestUrl);
+  assert.equal(store.getByUuid(profile.uuid).settings.debridKey, details.debridKey);
+});
+
+test('AllDebrid approval blocks an edit without changing its saved profile and retry preserves the install link', async t => {
+  let store, approvedKey = details.debridKey, checks = 0;
+  const newKey = 'debrid_rotated_secret';
+  const f = await fixture(t, config => ({
+    store: store = new ProfileStore(config),
+    verifyProfile: settings => new AllDebrid(settings.debridKey, { fetchImpl: async () => {
+      checks++;
+      return settings.debridKey === approvedKey
+        ? Response.json({ status: 'success', data: { user: {} } })
+        : Response.json({ status: 'error', error: { code: 'AUTH_BLOCKED', message: `${newKey} https://1fichier.com/?private-file` } }, { status: 403 });
+    } }).checkAccount(),
+  }));
+  const { profile, cookie } = await f.create();
+  const before = store.getByUuid(profile.uuid);
+  const streamPath = `/${tokenOf(profile)}/stream/movie/tt0133093.json`;
+  const beforeStreams = await (await f.request(streamPath)).json();
+  const body = { uuid: profile.uuid, revision: profile.revision, debridKey: newKey, language: 'French' };
+  const blocked = await f.request('/api/profiles', 'PATCH', body, cookie);
+  assert.equal(blocked.status, 502);
+  assert.equal(blocked.headers.get('set-cookie'), null);
+  const failure = await blocked.json();
+  assert.equal(failure.error.code, 'ALLDEBRID_AUTH_BLOCKED');
+  assert.match(failure.error.message, /email/i);
+  assert.ok(!JSON.stringify(failure).includes(newKey));
+  assert.ok(!JSON.stringify(failure).includes('private-file'));
+  assert.deepEqual(store.getByUuid(profile.uuid), before);
+  assert.deepEqual(await (await f.session(cookie)).json(), profile);
+  assert.deepEqual(await (await f.request(streamPath)).json(), beforeStreams);
+  assert.equal(f.calls.length, 1, 'A rejected save must preserve the existing stream cache');
+
+  approvedKey = newKey;
+  const retried = await f.request('/api/profiles', 'PATCH', body, cookie);
+  assert.equal(retried.status, 200);
+  const saved = await retried.json();
+  assert.equal(saved.manifestUrl, profile.manifestUrl);
+  assert.equal(saved.revision, profile.revision + 1);
+  assert.equal(saved.settings.language, 'French');
+  assert.equal(store.getByUuid(profile.uuid).settings.debridKey, newKey);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM profiles').get().count, 1);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM profile_sessions').get().count, 1);
+  assert.equal(checks, 3);
+  const afterStreams = await (await f.request(streamPath)).json();
+  assert.match(afterStreams.streams[0].title, /French/);
+  assert.equal(f.calls.length, 2, 'The successful save must refresh the existing stream cache');
 });
 
 for (const mutation of ['save', 'rotate', 'delete']) {

@@ -10,6 +10,8 @@ let profile = null;
 let busy = false;
 let conflicted = false;
 let action = '';
+let pendingEmailConfirmation = false;
+let accountInputRevision = 0;
 const selectedProvider = () => form.elements.debridProvider.value;
 const buttons = ['save-button', 'login-button', 'claim-button', 'logout-button', 'rotate-button', 'password-button', 'delete-button', 'reload-button', 'confirm-action', 'cancel-action', 'new-setup-button', 'show-login-button', 'reset-cache-defaults'];
 const accessButtons = ['save-button', 'rotate-button', 'password-button', 'delete-button', 'reset-cache-defaults'];
@@ -17,6 +19,18 @@ const accessButtons = ['save-button', 'rotate-button', 'password-button', 'delet
 function status(message, kind = '') {
   $('status').textContent = message;
   $('status').dataset.kind = kind;
+}
+function setPendingEmailConfirmation(value) {
+  pendingEmailConfirmation = value;
+  $('alldebrid-confirmation').hidden = !value;
+  $('save-button').textContent = value ? "I've confirmed the email — continue"
+    : profile && !profile.legacy ? 'Save changes' : 'Create my install link';
+  if (value) $('save-button').setAttribute('aria-describedby', 'alldebrid-confirmation');
+  else $('save-button').removeAttribute('aria-describedby');
+}
+function accountInputsChanged() {
+  accountInputRevision++;
+  setPendingEmailConfirmation(false);
 }
 function setBusy(value) {
   busy = value;
@@ -58,6 +72,7 @@ function updateMetadataField() {
       : 'Leave empty to use Cinemeta.';
 }
 function view(mode) {
+  accountInputsChanged();
   $('configuration-form').hidden = !['create', 'edit'].includes(mode);
   $('login-form').hidden = mode !== 'login';
   $('claim-form').hidden = mode !== 'claim';
@@ -76,6 +91,7 @@ function view(mode) {
 }
 function clearProfile() {
   profile = null;
+  accountInputsChanged();
   conflicted = false;
   $('reload-button').hidden = true;
   $('install-result').hidden = true;
@@ -95,6 +111,7 @@ function clearProfile() {
 }
 function showProfile(result) {
   profile = result;
+  accountInputsChanged();
   requestedUuid = result.uuid;
   conflicted = false;
   $('reload-button').hidden = true;
@@ -140,6 +157,7 @@ async function api(path, method, data) {
   return result;
 }
 function handleError(error, inDialog = false) {
+  setPendingEmailConfirmation(false);
   if (error.status === 409 && profile && !profile.legacy) {
     conflicted = true;
     if ($('access-dialog').open) $('access-dialog').close();
@@ -182,7 +200,14 @@ $('reset-cache-defaults').addEventListener('click', () => {
   for (const [key, value] of Object.entries(cacheDefaults)) $(`cache-${key}`).value = value;
   status('Cache defaults restored in the form. Save the configuration to apply them.');
 });
-for (const input of form.elements.debridProvider) input.addEventListener('change', () => { $('debrid-key').value = ''; updateKeyFields(); });
+for (const id of ['elysium-key', 'debrid-key']) {
+  for (const event of ['input', 'change']) $(id).addEventListener(event, accountInputsChanged);
+}
+for (const input of form.elements.debridProvider) input.addEventListener('change', () => {
+  accountInputsChanged();
+  $('debrid-key').value = '';
+  updateKeyFields();
+});
 $('new-setup-button').addEventListener('click', () => {
   if (busy) return;
   managementToken = ''; requestedUuid = '';
@@ -199,6 +224,8 @@ form.addEventListener('submit', async event => {
   if (busy || conflicted) return;
   const editing = Boolean(profile && !profile.legacy);
   if (!editing && !matchingPasswords('create-password', 'create-confirm')) return;
+  const submittedAccountRevision = accountInputRevision;
+  let preservePasswords = false;
   setBusy(true); status('Checking your accounts and saving your configuration…');
   try {
     const data = { elysiumKey: $('elysium-key').value, debridKey: $('debrid-key').value, debridProvider: selectedProvider(),
@@ -211,8 +238,19 @@ form.addEventListener('submit', async event => {
     showProfile(result);
     status(editing ? 'Changes saved. Your installation link is unchanged; refresh the stream list in your player.' : 'Your private install link is ready. Save your UUID and password in your password manager.', 'success');
     if (!editing) $('install-result').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'nearest' });
-  } catch (error) { handleError(error); }
-  finally { clearPasswords(form); setBusy(false); }
+  } catch (error) {
+    if (error.code === 'ALLDEBRID_AUTH_BLOCKED' && selectedProvider() === 'alldebrid' && submittedAccountRevision === accountInputRevision) {
+      preservePasswords = true;
+      setPendingEmailConfirmation(true);
+      status('');
+    } else if (error.code === 'ALLDEBRID_AUTH_BLOCKED') {
+      setPendingEmailConfirmation(false);
+      status('Account details changed during verification. Submit the updated details to continue.');
+    } else handleError(error);
+  } finally {
+    if (!preservePasswords || !pendingEmailConfirmation) clearPasswords(form);
+    setBusy(false);
+  }
 });
 $('login-form').addEventListener('submit', async event => {
   event.preventDefault();

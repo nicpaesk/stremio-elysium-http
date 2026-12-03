@@ -79,3 +79,31 @@ test('provider errors report safe messages without reflecting keys or hoster URL
   const request = createRequester(async () => { throw new DOMException('secret URL', 'TimeoutError'); });
   await assert.rejects(request('https://example.test'), { code: 'UPSTREAM_TIMEOUT' });
 });
+
+test('AllDebrid account approval errors stay distinct and allow an immediate explicit retry', async () => {
+  for (const status of [200, 403]) {
+    let approved = false, calls = 0;
+    const secret = 'account-approval-test-key';
+    const provider = new AllDebrid(secret, { fetchImpl: async (url, options) => {
+      calls++;
+      assert.equal(url, 'https://api.alldebrid.com/v4/user');
+      assert.equal(options.method, 'GET');
+      assert.equal(options.headers.Authorization, `Bearer ${secret}`);
+      return approved
+        ? json({ status: 'success', data: { user: {} } })
+        : json({ status: 'error', error: { code: 'AUTH_BLOCKED', message: `${secret} https://1fichier.com/?private-file` } }, status);
+    } });
+    await assert.rejects(provider.checkAccount(), error => {
+      assert.equal(error.code, 'ALLDEBRID_AUTH_BLOCKED');
+      assert.equal(error.status, 502);
+      assert.match(error.message, /email/i);
+      assert.ok(!error.message.includes(secret));
+      assert.ok(!error.message.includes('private-file'));
+      return true;
+    });
+    assert.equal(calls, 1, 'An approval error must not trigger automatic retries');
+    approved = true;
+    await provider.checkAccount();
+    assert.equal(calls, 2, 'Explicit retry must recheck the account after approval');
+  }
+});
