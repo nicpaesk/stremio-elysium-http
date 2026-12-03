@@ -64,4 +64,5 @@ export class AllDebrid {
     if (!target) throw new AddonError('ALLDEBRID_INVALID_LINK', 'AllDebrid did not return a playable HTTP link.');
     return { url: target.href, filename: data.filename || '', size: data.filesize };
   }
+  async checkAccount() { await this.call('user'); }
 }

@@ -1,13 +1,13 @@
 import { Cache } from './cache.js';
 import { AddonError } from './errors.js';
 import { Elysium } from './elysium.js';
-import { AllDebrid } from './alldebrid.js';
-import { createRequester, readJson } from './http.js';
+import { createProvider, providerInfo } from './providers/index.js';
+import { createRequester, readJson, httpUrl } from './http.js';
 import { parseVideoId, matchTitles, usableRelease, isVideo } from './matching.js';
 
 export const manifest = {
-  id: 'org.nicpaesk.elysium.http', version: '0.1.0', name: 'Elysium HTTP · AllDebrid',
-  description: 'HTTP streams from Elysium, resolved through your AllDebrid account.',
+  id: 'org.nicpaesk.elysium.http', version: '0.2.0', name: 'Elysium HTTP',
+  description: 'HTTP streams from Elysium, resolved through your selected debrid account.',
   resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
   types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],
   behaviorHints: { p2p: false },
@@ -16,10 +16,11 @@ export const manifest = {
 const values = value => Array.isArray(value) ? value.join(', ') : typeof value === 'string' ? value : '';
 const qualityRank = release => Number(`${release.quality} ${release.file_name}`.match(/(2160|1080|720|480)p/i)?.[1] || 0);
 
-export function createAddon(config, { fetchImpl, elysium, alldebrid, metadata } = {}) {
+export function createAddon(config, { fetchImpl, elysium, debrid, metadata } = {}) {
   const request = createRequester(fetchImpl);
+  const provider = providerInfo(config.debridProvider);
   elysium ||= new Elysium(config.elysiumKey, { fetchImpl, language: config.language });
-  alldebrid ||= new AllDebrid(config.alldebridKey, { fetchImpl });
+  debrid ||= createProvider(config, { fetchImpl });
   const metaCache = new Cache(60 * 60 * 1000);
   const releaseCache = new Cache(5 * 60 * 1000);
   const playbackCache = new Cache(60 * 1000, 100);
@@ -58,12 +59,12 @@ export function createAddon(config, { fetchImpl, elysium, alldebrid, metadata } 
         const size = Number(release.size_bytes);
         const description = [release.file_name, language && `Audio: ${language}`, subs && `Subs: ${subs}`, size > 0 && `${(size / 1024 ** 3).toFixed(2)} GiB`].filter(Boolean).join('\n');
         return {
-          name: `Elysium · AD\n${quality}`, title: description, description,
-          url: `${config.publicBaseUrl}/${config.addonToken}/play/${release.id}`,
+          name: `Elysium · ${provider.tag}\n${quality}`, title: description, description,
+          url: `${config.publicBaseUrl}/${config.addonToken}/play/${provider.id}/${release.id}`,
           behaviorHints: {
             notWebReady: true, filename: release.file_name,
             ...(Number.isSafeInteger(size) && size > 0 ? { videoSize: size } : {}),
-            bingeGroup: `elysium-ad-${quality}-${language}`,
+            bingeGroup: `elysium-${provider.id}-${quality}-${language}`,
           },
         };
       }),
@@ -71,13 +72,22 @@ export function createAddon(config, { fetchImpl, elysium, alldebrid, metadata } 
     };
   }
 
-  async function play(id) {
+  async function play(id, providerId = provider.id) {
+    // Cached Stremio options from a previous configuration must not use a different account.
+    if (providerId !== provider.id) throw new AddonError('PROVIDER_CHANGED', 'The selected debrid provider has changed. Refresh the stream list.', 404);
     return playbackCache.load(id, async () => {
       const hoster = await hosterCache.load(id, () => elysium.hosterLink(id));
-      const result = await alldebrid.resolve(hoster, id);
+      const result = await debrid.resolve(hoster, id);
+      const target = httpUrl(result.url);
+      let decoded;
+      try { decoded = decodeURIComponent(target?.href || ''); } catch { decoded = null; }
+      const secrets = [config.elysiumKey, config.debridKey ?? config.alldebridKey].filter(Boolean);
+      if (!target || decoded === null || secrets.some(key => target.href.includes(key) || decoded.includes(key))) {
+        throw new AddonError('INVALID_PLAYBACK_URL', 'The provider did not return a safe HTTP media URL.');
+      }
       if (!isVideo(result.filename)) throw new AddonError('UNSUPPORTED_FILE', 'This release is not a directly playable video file. Archives and season packs are not supported.');
-      return result.url;
+      return target.href;
     });
   }
-  return { manifest, streams, play };
+  return { manifest: { ...manifest, name: `Elysium HTTP · ${provider.name}` }, streams, play };
 }

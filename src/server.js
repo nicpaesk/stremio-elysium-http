@@ -28,7 +28,7 @@ export function createServer(config, { addon = createAddon(config), logger = con
     try {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname === '/health') return send(200, { status: 'ok' });
-      if (url.pathname === '/') return send(200, { name: 'Elysium HTTP · AllDebrid', installation: 'Use /<ADDON_TOKEN>/manifest.json as the Stremio add-on URL.' });
+      if (url.pathname === '/') return send(200, { name: 'Elysium HTTP', installation: 'Use /<ADDON_TOKEN>/manifest.json as the Stremio add-on URL.' });
       const parts = url.pathname.split('/').slice(1).map(decodeURIComponent);
       if (!tokenMatches(parts.shift(), config.addonToken)) return send(404, { error: 'Not found' });
       if (parts.length === 1 && parts[0] === 'manifest.json') return send(200, addon.manifest);
@@ -36,10 +36,15 @@ export function createServer(config, { addon = createAddon(config), logger = con
         if (req.method === 'HEAD') return send(200, {});
         return send(200, await addon.streams(parts[1], parts[2].slice(0, -5)));
       }
-      if (parts.length === 2 && parts[0] === 'play' && /^[1-9]\d{0,14}$/.test(parts[1])) {
-        // A preflight HEAD must not consume an Elysium download or AllDebrid unlock.
+      const legacyPlay = parts.length === 2 && parts[0] === 'play';
+      const namedPlay = parts.length === 3 && parts[0] === 'play';
+      const providerId = legacyPlay ? 'alldebrid' : parts[1];
+      const releaseId = legacyPlay ? parts[1] : parts[2];
+      if ((legacyPlay || namedPlay) && /^[1-9]\d{0,14}$/.test(releaseId)) {
+        if (providerId !== (config.debridProvider || 'alldebrid')) return send(404, { error: 'Provider changed; refresh the stream list.' });
+        // A preflight HEAD must not consume an Elysium download or provider unlock.
         if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
-        const target = await addon.play(parts[1]);
+        const target = await addon.play(releaseId, providerId);
         res.writeHead(302, { Location: target });
         return res.end();
       }

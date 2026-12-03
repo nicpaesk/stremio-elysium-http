@@ -1,7 +1,7 @@
 import { loadConfig } from '../src/config.js';
 import { createAddon } from '../src/addon.js';
 import { Elysium } from '../src/elysium.js';
-import { AllDebrid } from '../src/alldebrid.js';
+import { createProvider, providerInfo } from '../src/providers/index.js';
 import { publicError } from '../src/errors.js';
 
 // Read-only by default. --resolve follows ONE release redirect and unlocks it;
@@ -11,10 +11,10 @@ try {
   const elysium = new Elysium(config.elysiumKey);
   await elysium.get('me');
   console.log('Elysium authentication: OK');
-  const alldebrid = new AllDebrid(config.alldebridKey);
-  const account = await alldebrid.call('user');
-  console.log(`AllDebrid authentication: OK; premium: ${Boolean(account.user?.isPremium)}`);
-  const addon = createAddon(config, { elysium, alldebrid });
+  const debrid = createProvider(config);
+  await debrid.checkAccount();
+  console.log(`${providerInfo(config.debridProvider).name} authentication: OK (host access is checked during resolution)`);
+  const addon = createAddon(config, { elysium, debrid });
   const id = process.env.SMOKE_ID || 'tt0133093';
   const type = id.includes(':') ? 'series' : 'movie';
   const { streams } = await addon.streams(type, id);

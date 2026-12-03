@@ -4,11 +4,12 @@ import { createAddon } from '../src/addon.js';
 import { createServer } from '../src/server.js';
 import { loadConfig } from '../src/config.js';
 import { Cache } from '../src/cache.js';
+import { PROVIDERS } from '../src/providers/index.js';
 
-const config = { addonToken: 'a'.repeat(64), publicBaseUrl: 'http://localhost:7000', maxStreams: 30, elysiumKey: 'secret-e', alldebridKey: 'secret-ad' };
-function fixture() {
+const config = { addonToken: 'a'.repeat(64), publicBaseUrl: 'http://localhost:7000', maxStreams: 30, elysiumKey: 'secret-e', debridProvider: 'alldebrid', debridKey: 'secret-ad' };
+function fixture(provider = 'alldebrid') {
   const calls = { titles: 0, releases: 0, hoster: 0, unlock: 0 };
-  const addon = createAddon(config, {
+  const addon = createAddon({ ...config, debridProvider: provider }, {
     metadata: async () => ({ name: 'Example Show', moviedb_id: 42 }),
     elysium: {
       searchTitles: async () => { calls.titles++; return [{ id: 1, title: 'Localized Show', type: 'tv', tmdb_id: 42 }]; },
@@ -20,7 +21,7 @@ function fixture() {
       ]; },
       hosterLink: async () => { calls.hoster++; return 'https://1fichier.com/?private'; },
     },
-    alldebrid: { resolve: async () => { calls.unlock++; return { url: 'https://cdn.example/video.mkv', filename: 'video.mkv' }; } },
+    debrid: { resolve: async () => { calls.unlock++; return { url: 'https://cdn.example/video.mkv', filename: 'video.mkv' }; } },
   });
   return { addon, calls };
 }
@@ -29,7 +30,7 @@ test('lists matched episodes without unlocking, reuses title results across epis
   const { addon, calls } = fixture();
   const first = await addon.streams('series', 'tt0903747:1:1');
   assert.equal(first.streams.length, 1);
-  assert.equal(first.streams[0].url, `${config.publicBaseUrl}/${config.addonToken}/play/10`);
+  assert.equal(first.streams[0].url, `${config.publicBaseUrl}/${config.addonToken}/play/alldebrid/10`);
   assert.equal(first.streams[0].behaviorHints.notWebReady, true);
   assert.equal(first.streams[0].behaviorHints.videoSize, 1073741824);
   assert.match(first.streams[0].title, /French/);
@@ -53,7 +54,7 @@ test('concurrent playback resolves once and uses a short-lived URL cache', async
 });
 
 test('rejects archive filenames returned by AllDebrid', async () => {
-  const addon = createAddon(config, { elysium: { hosterLink: async () => 'https://1fichier.com/?x' }, alldebrid: { resolve: async () => ({ url: 'https://cdn.example/pack.zip', filename: 'pack.zip' }) } });
+  const addon = createAddon(config, { elysium: { hosterLink: async () => 'https://1fichier.com/?x' }, debrid: { resolve: async () => ({ url: 'https://cdn.example/pack.zip', filename: 'pack.zip' }) } });
   await assert.rejects(addon.play('10'), { code: 'UNSUPPORTED_FILE' });
 });
 
@@ -110,4 +111,47 @@ test('configuration requires secrets, a strong install token, and a valid origin
   assert.throws(() => loadConfig({ ...env, ADDON_TOKEN: 'short' }));
   assert.throws(() => loadConfig({ ...env, PUBLIC_BASE_URL: 'https://user:pass@example.com' }));
   assert.throws(() => loadConfig({ ...env, ALLDEBRID_API_KEY: '' }));
+});
+
+for (const [id, info] of Object.entries(PROVIDERS)) {
+  test(`${info.name}: stream labels, playback URL and binge group identify the provider`, async () => {
+    const { addon, calls } = fixture(id);
+    assert.equal(addon.manifest.name, `Elysium HTTP · ${info.name}`);
+    const { streams } = await addon.streams('series', 'tt0903747:1:1');
+    assert.match(streams[0].name, new RegExp(`Elysium · ${info.tag}`));
+    assert.equal(streams[0].url, `${config.publicBaseUrl}/${config.addonToken}/play/${id}/10`);
+    assert.ok(streams[0].behaviorHints.bingeGroup.startsWith(`elysium-${id}-`));
+    assert.equal(calls.unlock, 0);
+    const other = id === 'alldebrid' ? 'realdebrid' : 'alldebrid';
+    await assert.rejects(addon.play('10', other), { code: 'PROVIDER_CHANGED' });
+    assert.equal(calls.hoster, 0);
+  });
+}
+
+test('switching providers rejects stale named and legacy AllDebrid links before any work', async t => {
+  const { addon, calls } = fixture('realdebrid');
+  const server = createServer({ ...config, debridProvider: 'realdebrid' }, { addon });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}/${config.addonToken}/play`;
+  for (const suffix of ['/10', '/alldebrid/10', '/unknown/10']) {
+    for (const method of ['GET', 'HEAD']) assert.equal((await fetch(base + suffix, { method, redirect: 'manual' })).status, 404);
+  }
+  assert.equal(calls.hoster, 0); assert.equal(calls.unlock, 0);
+  const response = await fetch(`${base}/realdebrid/10`, { redirect: 'manual' });
+  assert.equal(response.status, 302);
+  assert.equal(response.headers.get('location'), 'https://cdn.example/video.mkv');
+  assert.equal(calls.unlock, 1);
+});
+
+test('playback refuses API credentials reflected in upstream URLs for every provider', async () => {
+  for (const provider of Object.keys(PROVIDERS)) {
+    for (const secret of [config.elysiumKey, config.debridKey]) {
+      const addon = createAddon({ ...config, debridProvider: provider }, {
+        elysium: { hosterLink: async () => 'https://1fichier.com/?x' },
+        debrid: { resolve: async () => ({ url: `https://cdn.example/video.mkv?key=${secret}`, filename: 'video.mkv' }) },
+      });
+      await assert.rejects(addon.play('10'), { code: 'INVALID_PLAYBACK_URL' });
+    }
+  }
 });
