@@ -6,6 +6,7 @@ import { AddonError } from './errors.js';
 import { providerInfo } from './providers/index.js';
 import { isPasswordHash } from './passwords.js';
 import { normalizeCacheTtl } from './cache-settings.js';
+import { normalizeAiometadataUrl } from './metadata-url.js';
 
 const token = () => randomBytes(32).toString('base64url');
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -39,12 +40,21 @@ export function validateProfile(input, previous) {
   const language = input.language ?? previous?.language ?? '';
   if (typeof language !== 'string' || language.length > 80 || /[\x00-\x1f\x7f]/.test(language)) throw new AddonError('INVALID_CONFIG', 'Enter a valid audio language filter.', 400);
   const cacheTtl = normalizeCacheTtl(input.cacheTtl, previous?.cacheTtl);
-  return { elysiumKey, debridKey, debridProvider: provider.id, maxStreams, language: language.trim(), cacheTtl };
+  if (input.clearAiometadataUrl !== undefined && typeof input.clearAiometadataUrl !== 'boolean') {
+    throw new AddonError('INVALID_CONFIG', 'Choose whether to clear the saved AIOMetadata URL.', 400);
+  }
+  // Like API keys, a blank editor field retains the secret. Clearing it must
+  // be deliberate, because the saved URL is never sent back to the browser.
+  const aiometadataUrl = input.clearAiometadataUrl ? ''
+    : normalizeAiometadataUrl(input.aiometadataUrl === undefined ? '' : input.aiometadataUrl)
+      || normalizeAiometadataUrl(previous?.aiometadataUrl || '');
+  return { elysiumKey, debridKey, debridProvider: provider.id, maxStreams, language: language.trim(), cacheTtl, aiometadataUrl };
 }
 
 export function publicProfile(settings) {
   return { debridProvider: settings.debridProvider, maxStreams: settings.maxStreams, language: settings.language,
-    cacheTtl: normalizeCacheTtl(settings.cacheTtl), hasElysiumKey: true, hasDebridKey: true };
+    cacheTtl: normalizeCacheTtl(settings.cacheTtl), hasElysiumKey: true, hasDebridKey: true,
+    hasAiometadataUrl: Boolean(settings.aiometadataUrl) };
 }
 
 export class ProfileStore {

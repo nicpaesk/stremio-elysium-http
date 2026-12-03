@@ -45,6 +45,18 @@ function updateKeyFields() {
   $('elysium-key').required = !editing;
   $('elysium-key').placeholder = editing ? 'Saved securely · leave blank to keep' : 'els_…';
 }
+function updateMetadataField() {
+  const saved = Boolean(profile && !profile.legacy && profile.settings.hasAiometadataUrl);
+  $('clear-aiometadata-label').hidden = !saved;
+  if (!saved) $('clear-aiometadata').checked = false;
+  const removing = saved && $('clear-aiometadata').checked;
+  $('aiometadata-url').disabled = removing;
+  $('aiometadata-url').placeholder = saved ? 'Saved securely · leave blank to keep' : 'https://…/manifest.json';
+  $('aiometadata-state').textContent = removing
+    ? 'Saving will remove the saved URL and restore Cinemeta.'
+    : saved ? 'AIOMetadata is configured. Leave the URL blank to keep it, or enter a new URL to replace it.'
+      : 'Leave empty to use Cinemeta.';
+}
 function view(mode) {
   $('configuration-form').hidden = !['create', 'edit'].includes(mode);
   $('login-form').hidden = mode !== 'login';
@@ -62,6 +74,7 @@ function view(mode) {
   $('mode-badge').textContent = { create: 'Personal setup', login: 'Saved configuration', edit: 'Signed in', claim: 'Existing setup' }[mode];
   $('save-button').textContent = mode === 'edit' ? 'Save changes' : 'Create my install link';
   updateKeyFields();
+  updateMetadataField();
 }
 function clearProfile() {
   profile = null;
@@ -74,6 +87,10 @@ function clearProfile() {
   $('install-stremio').href = '#';
   form.reset();
   $('cache-settings').open = false;
+  $('metadata-settings').open = false;
+  $('aiometadata-url').value = '';
+  $('aiometadata-url').disabled = false;
+  $('clear-aiometadata').checked = false;
   $('elysium-key').value = ''; $('debrid-key').value = '';
   clearPasswords(); clearCopyFallbacks();
   if ($('access-dialog').open) $('access-dialog').close();
@@ -89,6 +106,8 @@ function showProfile(result) {
   $('max-streams').value = result.settings.maxStreams;
   for (const [key, fallback] of Object.entries(cacheDefaults)) $(`cache-${key}`).value = result.settings.cacheTtl?.[key] ?? fallback;
   $('elysium-key').value = ''; $('debrid-key').value = '';
+  $('aiometadata-url').value = '';
+  $('clear-aiometadata').checked = false;
   $('login-uuid').value = result.uuid;
   $('legacy-access-note').hidden = true;
   if (result.legacy) {
@@ -152,6 +171,11 @@ function matchingPasswords(passwordId, confirmId) {
 for (const [passwordId, confirmId] of [['create-password', 'create-confirm'], ['claim-password', 'claim-confirm'], ['new-password', 'new-confirm']]) {
   for (const id of [passwordId, confirmId]) $(id).addEventListener('input', () => $(confirmId).setCustomValidity(''));
 }
+$('aiometadata-url').addEventListener('invalid', () => { $('metadata-settings').open = true; });
+$('clear-aiometadata').addEventListener('change', () => {
+  if ($('clear-aiometadata').checked) $('aiometadata-url').value = '';
+  updateMetadataField();
+});
 for (const key of Object.keys(cacheDefaults)) {
   $(`cache-${key}`).addEventListener('invalid', () => { $('cache-settings').open = true; });
 }
@@ -181,6 +205,8 @@ form.addEventListener('submit', async event => {
   try {
     const data = { elysiumKey: $('elysium-key').value, debridKey: $('debrid-key').value, debridProvider: selectedProvider(),
       language: $('language').value, maxStreams: Number($('max-streams').value),
+      aiometadataUrl: $('aiometadata-url').value.trim(),
+      ...($('clear-aiometadata').checked ? { clearAiometadataUrl: true } : {}),
       cacheTtl: Object.fromEntries(Object.keys(cacheDefaults).map(key => [key, Number($(`cache-${key}`).value)])),
       ...(editing ? { uuid: profile.uuid, revision: profile.revision } : { password: $('create-password').value, remember: $('create-remember').checked }) };
     const result = await api('/api/profiles', editing ? 'PATCH' : 'POST', data);
@@ -196,7 +222,7 @@ $('login-form').addEventListener('submit', async event => {
   setBusy(true); status('Signing in…');
   try {
     showProfile(await api('/api/login', 'POST', { uuid: $('login-uuid').value.trim(), password: $('login-password').value, remember: $('login-remember').checked }));
-    status('Signed in. Leave saved API keys blank to keep them.', 'success');
+    status('Signed in. Leave saved API keys and the metadata URL blank to keep them.', 'success');
   } catch (error) { handleError(error); }
   finally { clearPasswords($('login-form')); setBusy(false); }
 });
@@ -315,7 +341,7 @@ async function start() {
     } else {
       const result = await api('/api/session', 'POST', requestedUuid ? { uuid: requestedUuid } : {});
       showProfile(result);
-      status('Signed in. Leave saved API keys blank to keep them.');
+      status('Signed in. Leave saved API keys and the metadata URL blank to keep them.');
     }
   } catch (error) {
     if (managementToken) {

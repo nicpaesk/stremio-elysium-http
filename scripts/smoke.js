@@ -4,6 +4,7 @@ import { Elysium } from '../src/elysium.js';
 import { createProvider, providerInfo } from '../src/providers/index.js';
 import { AddonError, publicError } from '../src/errors.js';
 import { httpUrl } from '../src/http.js';
+import { parseVideoId } from '../src/matching.js';
 
 // Read-only by default. --resolve unlocks ONE release but never downloads media.
 async function request(url) {
@@ -38,7 +39,8 @@ async function hosted(manifestUrl, type, id, resolve) {
 
 try {
   const id = process.env.SMOKE_ID || 'tt0133093';
-  const type = id.includes(':') ? 'series' : 'movie';
+  const type = parseVideoId('movie', id) ? 'movie' : parseVideoId('series', id) ? 'series' : null;
+  if (!type) throw new AddonError('SMOKE_CONFIG', 'Set SMOKE_ID to an IMDb, TMDB or TVDB movie ID or an explicit season/episode ID.', 400);
   const resolve = process.argv.includes('--resolve');
   if (process.env.SMOKE_MANIFEST_URL) {
     await hosted(process.env.SMOKE_MANIFEST_URL, type, id, resolve);

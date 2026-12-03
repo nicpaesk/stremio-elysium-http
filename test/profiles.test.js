@@ -5,7 +5,7 @@ import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ProfileStore, validateProfile } from '../src/profiles.js';
+import { ProfileStore, validateProfile, publicProfile } from '../src/profiles.js';
 import { DEFAULT_CACHE_TTL } from '../src/cache-settings.js';
 import { loadConfig } from '../src/config.js';
 import { RateLimit, clientAddress } from '../src/limits.js';
@@ -199,7 +199,7 @@ test('sessions expire, are individually revocable, bounded per profile and remov
 });
 
 test('profile validation retains hidden keys only for the same provider and whitelists settings', () => {
-  assert.deepEqual(validateProfile({ elysiumKey: '', debridKey: '', language: ' French ', injected: 'ignored' }, settings), { ...settings, language: 'French', cacheTtl: DEFAULT_CACHE_TTL });
+  assert.deepEqual(validateProfile({ elysiumKey: '', debridKey: '', language: ' French ', injected: 'ignored' }, settings), { ...settings, language: 'French', cacheTtl: DEFAULT_CACHE_TTL, aiometadataUrl: '' });
   assert.throws(() => validateProfile({ debridProvider: 'realdebrid', debridKey: '' }, settings), { status: 400 });
   assert.equal(validateProfile({ debridProvider: 'real-debrid', debridKey: 'new-key' }, settings).debridProvider, 'realdebrid');
   for (const change of [{ debridProvider: 'unknown' }, { elysiumKey: 'bad' }, { debridKey: 'a\nb' }, { maxStreams: 101 }, { maxStreams: 1.5 }, { language: ['French'] }]) {
@@ -235,4 +235,62 @@ test('forwarded client addresses are used only for the configured proxy depth', 
   assert.equal(clientAddress(req, 2), '198.51.100.1');
   req.headers['x-forwarded-for'] = 'forged';
   assert.equal(clientAddress(req, 1), '127.0.0.1');
+});
+
+test('AIOMetadata configuration is optional, hidden, retained by blank edits and explicitly clearable', () => {
+  const url = 'https://metadata.example.org/private-profile-token/manifest.json';
+  const replacement = 'https://metadata.example.org/replacement-private-token/manifest.json';
+  assert.equal(validateProfile({}, settings).aiometadataUrl, '');
+  assert.equal(publicProfile(settings).hasAiometadataUrl, false);
+  const saved = validateProfile({ aiometadataUrl: url }, settings);
+  assert.equal(saved.aiometadataUrl, url);
+  for (const edit of [{}, { aiometadataUrl: '' }, { aiometadataUrl: '   ' }, { clearAiometadataUrl: false }]) {
+    assert.equal(validateProfile(edit, saved).aiometadataUrl, url);
+  }
+  assert.equal(validateProfile({ aiometadataUrl: replacement }, saved).aiometadataUrl, replacement);
+  const cleared = validateProfile({ clearAiometadataUrl: true, aiometadataUrl: replacement }, saved);
+  assert.equal(cleared.aiometadataUrl, '');
+  assert.equal(cleared.clearAiometadataUrl, undefined);
+  assert.equal(publicProfile(cleared).hasAiometadataUrl, false);
+  const exposed = publicProfile(saved);
+  assert.equal(exposed.hasAiometadataUrl, true);
+  assert.equal(exposed.aiometadataUrl, undefined);
+  assert.ok(!JSON.stringify(exposed).includes('private-profile-token'));
+  for (const edit of [{ clearAiometadataUrl: 'true' }, { aiometadataUrl: [] }, { aiometadataUrl: 123 }, { aiometadataUrl: null }, { aiometadataUrl: 'http://metadata.example.org/manifest.json' }]) {
+    assert.throws(() => validateProfile(edit, saved), { status: 400 });
+  }
+});
+
+test('AIOMetadata URLs remain encrypted across saves and restarts without changing installation links', t => {
+  const { config, open } = fixture(t);
+  let store = open();
+  const url = 'https://metadata.example.org/secret-aiometadata-profile/manifest.json';
+  const profile = store.create(validateProfile({ aiometadataUrl: url }, settings), passwordHash);
+  const updated = store.update(profile.uuid, profile.revision, validateProfile({ aiometadataUrl: '', language: 'French' }, profile.settings));
+  assert.equal(updated.installToken, profile.installToken);
+  assert.equal(updated.settings.aiometadataUrl, url);
+  for (const file of readdirSync(config.dataDir)) {
+    const raw = readFileSync(join(config.dataDir, file));
+    assert.equal(raw.includes(Buffer.from(url)), false);
+    assert.equal(raw.includes(Buffer.from('secret-aiometadata-profile')), false);
+  }
+  store.close();
+  store = open();
+  const reopened = store.getByInstall(profile.installToken);
+  assert.equal(reopened.settings.aiometadataUrl, url);
+  assert.equal(publicProfile(reopened.settings).hasAiometadataUrl, true);
+  const cleared = store.update(reopened.uuid, reopened.revision, validateProfile({ clearAiometadataUrl: true }, reopened.settings));
+  assert.equal(cleared.settings.aiometadataUrl, '');
+  assert.equal(cleared.installToken, profile.installToken);
+});
+
+test('single mode reads the optional AIOMetadata manifest URL while hosted mode ignores owner metadata credentials', () => {
+  const single = { APP_MODE: 'single', ELYSIUM_API_KEY: 'test', ALLDEBRID_API_KEY: 'test', ADDON_TOKEN: 'a'.repeat(64) };
+  const url = 'https://metadata.example.org/private-single-profile/manifest.json';
+  assert.equal(loadConfig(single).aiometadataUrl, '');
+  assert.equal(loadConfig({ ...single, AIOMETADATA_MANIFEST_URL: url }).aiometadataUrl, url);
+  assert.throws(() => loadConfig({ ...single, AIOMETADATA_MANIFEST_URL: 'http://metadata.example.org/manifest.json' }), { status: 400 });
+  const hosted = loadConfig({ APP_MODE: 'multi', CONFIG_ENCRYPTION_KEY: 'a'.repeat(64), AIOMETADATA_MANIFEST_URL: url });
+  assert.equal(hosted.aiometadataUrl, undefined);
+  assert.ok(!JSON.stringify(hosted).includes('private-single-profile'));
 });

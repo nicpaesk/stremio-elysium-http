@@ -81,6 +81,17 @@
               <div><label for="max-streams">Maximum stream options</label><input id="max-streams" name="maxStreams" type="number" min="1" max="100" value="30" required><p class="field-help">Between 1 and 100 per movie or episode.</p></div>
             </div>
           </fieldset>
+          <details id="metadata-settings" class="advanced-settings">
+            <summary>Advanced · metadata</summary>
+            <div class="advanced-content">
+              <p class="section-description">Cinemeta supplies title metadata by default. Optionally use your own AIOMetadata manifest for title metadata and supported non-IMDb IDs.</p>
+              <label for="aiometadata-url">AIOMetadata manifest URL <span class="optional">optional</span></label>
+              <input id="aiometadata-url" name="aiometadataUrl" type="url" pattern="https://.+" maxlength="4096" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="https://…/manifest.json" aria-describedby="aiometadata-help aiometadata-state">
+              <p class="field-help" id="aiometadata-help">Paste your HTTPS AIOMetadata manifest URL. It can contain private credentials, so it is encrypted on the server and stays hidden after saving.</p>
+              <p class="field-help" id="aiometadata-state" aria-live="polite">Leave empty to use Cinemeta.</p>
+              <label class="checkbox-label" id="clear-aiometadata-label" for="clear-aiometadata" hidden><input id="clear-aiometadata" name="clearAiometadataUrl" type="checkbox"><span>Remove saved AIOMetadata URL and use Cinemeta</span></label>
+            </div>
+          </details>
           <details id="cache-settings" class="advanced-settings">
             <summary>Advanced · caching</summary>
             <div class="advanced-content">
@@ -104,7 +115,7 @@
             <label class="checkbox-label" for="create-remember"><input id="create-remember" type="checkbox"><span>Remember this browser for up to 30 days</span></label>
           </fieldset>
           <div class="form-footer">
-            <p class="privacy-note">Your keys are encrypted on this server. They won’t appear in your installation link. Only configure accounts you trust this instance to use.</p>
+            <p class="privacy-note">Your keys and optional metadata URL are encrypted on this server. They won’t appear in your installation link. Only configure accounts you trust this instance to use.</p>
             <button type="submit" class="primary" id="save-button">Create my install link</button>
           </div>
         </form>

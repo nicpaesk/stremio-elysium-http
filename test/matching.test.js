@@ -42,3 +42,29 @@ test('release filtering checks parent title and rejects archives', () => {
     assert.equal(usableRelease({ ...row, file_name: filename }, video, new Set([1])), false);
   }
 });
+
+test('parses TMDB and TVDB base identifiers and explicit episodes safely', () => {
+  assert.deepEqual(parseVideoId('movie', 'tmdb:603'), { type: 'movie', apiType: 'movie', tmdbId: '603' });
+  assert.deepEqual(parseVideoId('series', 'tvdb:81189:0:1'), { type: 'series', apiType: 'tv', tvdbId: '81189', season: 0, episode: 1 });
+  assert.equal(parseVideoId('series', 'tmdb:1396:1:2').episode, 2);
+  for (const id of ['tmdb:0', 'tvdb:-1', 'tmdb:001', 'tmdb:1/movie', 'tmdb:1?x=y', 'tvdb:999999999999999', 'kitsu:1', 'tvdb:1:2:3']) assert.equal(parseVideoId('movie', id), null, id);
+  for (const id of ['tmdb:1', 'tvdb:1:1:0', 'tvdb:1:1000:1', 'tmdb:1:1:1:1']) assert.equal(parseVideoId('series', id), null, id);
+});
+
+test('matches native TMDB/TVDB identities without equating absent IMDb values', () => {
+  const tmdbVideo = parseVideoId('movie', 'tmdb:603');
+  const rows = [
+    { id: 1, type: 'movie', title: 'Localized', tmdb_id: 603 },
+    { id: 2, type: 'movie', title: 'Different', tmdb_id: 604 },
+    { id: 3, type: 'movie', title: 'No identifiers' },
+  ];
+  assert.deepEqual(matchTitles(rows, { name: 'The Matrix' }, tmdbVideo).map(row => row.id), [1]);
+  assert.deepEqual(matchTitles([rows[2]], { name: 'The Matrix' }, tmdbVideo), []);
+  const tvdbVideo = parseVideoId('series', 'tvdb:81189:1:1');
+  assert.deepEqual(matchTitles([{ id: 4, type: 'tv', tvdb_id: 81189 }], { name: 'Show' }, tvdbVideo).map(row => row.id), [4]);
+});
+
+test('a conflicting external identifier vetoes a match even if another identifier agrees', () => {
+  const row = { id: 1, type: 'movie', title: 'The Matrix', year: 1999, tmdb_id: 603, imdb_id: 'tt0000001' };
+  assert.deepEqual(matchTitles([row], { name: 'The Matrix', year: '1999', tmdb_id: 603 }, video), []);
+});

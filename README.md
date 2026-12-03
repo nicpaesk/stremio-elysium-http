@@ -12,6 +12,7 @@ Supported services: **AllDebrid, Real-Debrid, Debrid-Link, Premiumize, and direc
 - [ ] **Premiumize:** configure an account, play a movie and an episode, confirm direct-download host support and seeking.
 - [ ] **1Fichier Premium (experimental):** play a movie and an episode; seek rapidly several times, repeat seeking after 5, 15 and 30 minutes of playback, then test a long pause and resume. If using a media proxy, compare its behavior with direct playback. **These live checks have not been completed.**
 - [ ] **Players:** install a private manifest in Stremio, Nuvio, and AIOStreams; test playback, an edited configuration, and a revoked link.
+- [ ] **AIOStreams + AIOMetadata:** test movie and series lookups in your own setup, exercise supported TMDB/TVDB identifiers, and check specials and episode order against the actual Elysium files. **Live testing is still required; an alternative episode order cannot be inferred automatically.**
 
 ## What visitors do
 
@@ -21,7 +22,7 @@ Supported services: **AllDebrid, Real-Debrid, Debrid-Link, Premiumize, and direc
 4. Save the generated **configuration UUID and password** together in a password manager. Optionally select **Remember this browser** when creating the configuration or signing in.
 5. Click **Install in Stremio**, or copy the generated HTTPS manifest URL into their player.
 
-The manifest is fetched from a URL, not downloaded as a file. It looks like `https://your-addon.example/<random-install-token>/manifest.json`; neither API keys nor the editing password are encoded in it. The UUID identifies the configuration but is not a streaming credential. The independent random token in the installation URL grants streaming access. The public `/manifest.json` advertises that configuration is required.
+The manifest is fetched from a URL, not downloaded as a file. It looks like `https://your-addon.example/<random-install-token>/manifest.json`; API keys, the editing password and any personal metadata URL are never encoded in it. The UUID identifies the configuration but is not a streaming credential. The independent random token in the installation URL grants streaming access. The public `/manifest.json` advertises that configuration is required.
 
 | Client | Installation |
 | --- | --- |
@@ -29,7 +30,7 @@ The manifest is fetched from a URL, not downloaded as a file. It looks like `htt
 | Nuvio | Add the manifest URL through its add-on manager. |
 | AIOStreams | Add it as a Custom addon. The AIOStreams instance must allow HTTP streams; some public instances disable them. See [AIOStreams setup](https://aiostreams.org/configuration/setup/). |
 
-This add-on provides streams for IMDb movie and episode IDs, not its own catalog. AIOStreams and client compatibility still need the live checks above. A hosted AIOStreams instance receives the private manifest token and can use it to request streams; use an instance you trust.
+This add-on provides streams, not its own catalog. By default it accepts IMDb movie and episode IDs. Configuring [AIOMetadata](#optional-aiometadata) additionally enables TMDB and TVDB identifiers. AIOStreams and client compatibility still need the live checks above. A hosted AIOStreams instance receives the private manifest token and can use it to request streams; use an instance you trust.
 
 ## Edit an installed configuration
 
@@ -51,13 +52,30 @@ Without **Remember this browser**, the session cookie lasts for the browser sess
 
 There is no email account or password-reset service. You can recover the UUID from the installed add-on's Configure link, but **a forgotten editing password requires a new configuration**. If you also need to disable the inaccessible old setup, revoke its dedicated Elysium and provider API keys with those services.
 
+## Optional AIOMetadata
+
+The default metadata source is Cinemeta for IMDb identifiers. To use a personal AIOMetadata configuration, enter its complete manifest URL under **Advanced · metadata** in the optional AIOMetadata field when creating or editing this add-on's profile. The URL is treated as a secret: it is saved inside the encrypted profile and is hidden when settings are reopened. Leaving the field blank while editing keeps the saved URL; use the explicit clear option to return to Cinemeta.
+
+Use a public HTTPS manifest URL ending in `/manifest.json`, without a query string or fragment, from an AIOMetadata instance you trust. Redirects and private network destinations are refused. It may contain access credentials, so do not post it publicly. This add-on does not require you to add a TMDB API key or choose a separate public identifier-mapping service. Configuring AIOMetadata in AIOStreams does not automatically supply its personal URL to this add-on; enter the URL here too when you need that metadata source.
+
+| Metadata configuration | Identifier prefixes advertised for movies and series |
+| --- | --- |
+| Default Cinemeta | `tt` (IMDb) |
+| Personal AIOMetadata URL configured | `tt`, `tmdb:`, `tvdb:` |
+
+The add-on validates the returned identity before matching Elysium releases. Conflicting or ambiguous mappings are excluded. Explicit season and episode numbers in a request are preserved; the selected episode must have one matching metadata video entry, and its encoded numbers must agree with its `season`/`episode` fields. Accepting a video ID in a different namespace also requires AIOMetadata to identify the requested numbering source. Missing or conflicting episode mappings return no streams. **It does not translate between aired, DVD, absolute or other alternative episode orders.** Use consistent ordering in AIOMetadata and the Elysium releases, and test specials explicitly: equal season/episode numbers alone cannot establish that two alternative orders describe the same episode.
+
+AIOMetadata requests require direct outbound DNS and HTTPS from the host. This client pins a validated public DNS address and does not use `HTTP_PROXY`/`HTTPS_PROXY`; proxy-only deployments need a compatible egress route. Responses are limited to 2 MiB and a 15-second deadline.
+
+A configured AIOMetadata source that fails does not silently fall back to Cinemeta. Fix the source or explicitly clear its saved URL to restore the default. Saving or clearing the URL keeps your installation URL stable, but changes the advertised identifier prefixes. **Refresh or reinstall the manifest in AIOStreams and your player if they still have the old prefixes cached.**
+
 ## Advanced caching
 
 Open the collapsed **Advanced · caching** section in the configuration editor to choose how long this add-on reuses completed lookup results. All values are whole seconds. The defaults suit normal use; shorter values make more upstream API calls, while longer values can retain older results.
 
 | Setting | Stored result | Default | Allowed range |
 | --- | --- | --- | --- |
-| Metadata | Cinemeta movie/series metadata used to identify a title | `3600` (1 hour) | `0`–`86400` |
+| Metadata | Movie/series metadata from the configured metadata source | `3600` (1 hour) | `0`–`86400` |
 | Releases | Matched Elysium title and release lookup results | `300` (5 minutes) | `0`–`86400` |
 | Hoster links | Elysium's redirect to the underlying hoster link | `1800` (30 minutes) | `0`–`86400` |
 | Playback links | Final HTTP media URLs returned by the selected provider | `60` (1 minute) | `0`–`3600` |
@@ -159,18 +177,18 @@ Profile creation is limited to 10 attempts per IP per 10 minutes; management req
 
 ## Privacy and account separation
 
-API keys and saved install tokens are encrypted at rest using AES-256-GCM. Installation-token lookup identifiers, browser session tokens and legacy management tokens are stored as SHA-256 hashes. Editing passwords are stored as salted scrypt hashes (`N=32768`, `r=8`, `p=1`, a random 16-byte salt), never as plaintext or as part of the installation URL. A UUID alone cannot load private settings or authorize a change.
+API keys, any saved AIOMetadata manifest URL, and install tokens are encrypted at rest using AES-256-GCM. Installation-token lookup identifiers, browser session tokens and legacy management tokens are stored as SHA-256 hashes. Editing passwords are stored as salted scrypt hashes (`N=32768`, `r=8`, `p=1`, a random 16-byte salt), never as plaintext or as part of the installation URL. A UUID alone cannot load private settings or authorize a change.
 
-The browser receives an `HttpOnly`, `SameSite=Strict` session cookie. HTTPS adds `Secure` and the `__Host-` cookie prefix. Profile API calls require same-origin JSON requests; the page does not store passwords or API keys in local storage. Legacy management tokens remain in the URL fragment and travel only in the upgrade API's JSON bodies. The page uses local assets, no analytics or third-party scripts, a restrictive content security policy, and a no-referrer policy.
+The browser receives an `HttpOnly`, `SameSite=Strict` session cookie. HTTPS adds `Secure` and the `__Host-` cookie prefix. Profile API calls require same-origin JSON requests; the page does not store passwords, API keys or personal metadata URLs in local storage. Legacy management tokens remain in the URL fragment and travel only in the upgrade API's JSON bodies. The page uses local assets, no analytics or third-party scripts, a restrictive content security policy, and a no-referrer policy.
 
-Encryption protects stored data, but the running server must decrypt keys to contact providers. **Users must trust the instance operator and hosting platform.** HTTPS protects submitted credentials in transit. Keep the installation URL private: anyone with it can request streams through that user's accounts, though it does not authorize editing. Keep the editing password private too: an authenticated editor can change settings, retrieve or regenerate the installation link, or delete the profile. Raw API keys and password hashes are never returned by the profile API.
+Encryption protects stored data, but the running server must decrypt keys to contact providers. **Users must trust the instance operator and hosting platform.** HTTPS protects submitted credentials in transit. Keep the installation URL private: anyone with it can request streams through that user's accounts, though it does not authorize editing. Keep the editing password private too: an authenticated editor can change settings, retrieve or regenerate the installation link, or delete the profile. Raw API keys, the saved AIOMetadata URL, and password hashes are never returned by the profile API.
 
 Each profile has its own Elysium client, provider client, search caches and playback caches. No user's authenticated releases, pending provider jobs, or resolved media URLs are shared with another profile. Native 1Fichier shares only API pacing and successful account-check expiry for the same credential, indexed by its hash. Saved changes increment a revision and invalidate the affected cached add-on. The server checks profile validity on every authenticated request and checks the revision again after stream lookup or playback resolution, so an in-flight request using an obsolete or revoked profile cannot return its result. Concurrent stale edits are rejected instead of overwriting newer settings. Application logs contain sanitized error codes only. `.env`, keys, databases and local data are excluded from Git; Docker copies only application files.
 
 ## Playback workflow
 
-1. The player requests an IMDb movie or episode ID such as `tt0903747:1:1`.
-2. Cinemeta supplies metadata. The add-on searches Elysium `/api/v1/titles` by name and matches type and TMDB ID. A unique exact name/year match is used only when a comparable ID is unavailable; conflicting IDs are rejected.
+1. The player requests a movie or episode ID, such as the IMDb episode `tt0903747:1:1`. A profile with AIOMetadata configured also accepts `tmdb:` and `tvdb:` identifiers.
+2. The selected metadata source supplies title information and identifiers. The add-on validates the identity, searches Elysium `/api/v1/titles` by name, and matches type and available IMDb, TMDB or TVDB IDs. A unique exact name/year match is used only when a comparable ID is unavailable; conflicting IDs and ambiguous mappings are rejected. Explicit season/episode numbering is retained rather than converted to another episode order.
 3. It reads matching `/api/v1/ddls` pages and filters series releases to the requested episode. `S01E02` and `1x02` filenames are supported; season packs, multi-episode releases, and known archives are excluded.
 4. The player receives quality, languages, size and private playback URLs. Listing streams does not unlock links or increment download counts.
 5. When a playback endpoint is requested, the add-on captures Elysium’s download redirect **without forwarding its bearer token**, sends the 1Fichier link to the selected debrid provider or directly to the 1Fichier Premium API, and redirects the player to the resolved media URL. A client's preload request can trigger this before Play is pressed; merely listing stream options does not.
@@ -193,7 +211,7 @@ Elysium’s download endpoint increments `downloads_count` and records an activi
 npm run check
 ```
 
-The offline tests cover provider contracts, matching, pagination, delayed jobs, redirects, separate-account caches and configurable lifetimes, encrypted persistence, password hashing, scoped sessions and expiry, stable-URL edits, explicit link regeneration, in-flight changes/revocation, origin checks, request limits, legacy profile migration, and single-account mode. GitHub Actions runs the same checks without account secrets. These tests use mock providers and do not replace the live checklist above.
+The offline tests cover provider contracts, metadata identity/numbering, matching, pagination, delayed jobs, redirects, separate-account caches and configurable lifetimes, encrypted persistence, password hashing, scoped sessions and expiry, stable-URL edits, explicit link regeneration, in-flight changes/revocation, origin checks, request limits, legacy profile migration, and single-account mode. GitHub Actions runs the same checks without account secrets. These tests use mock providers and do not replace the live checklist above.
 
 For a saved profile, put its private URL in `SMOKE_MANIFEST_URL` in your local `.env`, start/reach the server, then:
 
@@ -217,7 +235,7 @@ Existing `.env` files with `ADDON_TOKEN` and no `APP_MODE` keep their previous b
 | `premiumize` | `PREMIUMIZE_API_KEY` |
 | `onefichier` (experimental) | `ONEFICHIER_API_KEY` |
 
-`MAX_STREAMS` defaults to 30 (1–100); `ELYSIUM_LANGUAGE` optionally sets the exact Elysium language filter. Install `PUBLIC_BASE_URL/<ADDON_TOKEN>/manifest.json`. Changing a provider requires a restart and refreshed installation; stale provider-specific playback URLs are rejected. Changing `ADDON_TOKEN` revokes the old personal endpoint. In single mode, `npm run smoke` without `SMOKE_MANIFEST_URL` checks upstream accounts and stream lookup directly.
+`MAX_STREAMS` defaults to 30 (1–100); `ELYSIUM_LANGUAGE` optionally sets the exact Elysium language filter. `AIOMETADATA_MANIFEST_URL` optionally selects your personal AIOMetadata configuration; leave it blank to keep Cinemeta. Install `PUBLIC_BASE_URL/<ADDON_TOKEN>/manifest.json`. Changing a provider requires a restart and refreshed installation; stale provider-specific playback URLs are rejected. Changing `ADDON_TOKEN` revokes the old personal endpoint. In single mode, `npm run smoke` without `SMOKE_MANIFEST_URL` checks upstream accounts and stream lookup directly.
 
 To migrate to the hosted website, set `APP_MODE=multi`, add a stable `CONFIG_ENCRYPTION_KEY`, and restart. Create a profile in the page and reinstall its new URL. Remove obsolete owner credentials from `.env`. Old single-mode installation URLs are not automatically imported.
 

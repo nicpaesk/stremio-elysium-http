@@ -1,5 +1,6 @@
 import { httpUrl } from './http.js';
 import { providerInfo } from './providers/index.js';
+import { normalizeAiometadataUrl } from './metadata-url.js';
 
 export function loadConfig(env = process.env) {
   const mode = env.APP_MODE || (env.ADDON_TOKEN ? 'single' : 'multi');
@@ -30,5 +31,6 @@ export function loadConfig(env = process.env) {
     elysiumKey: env.ELYSIUM_API_KEY.trim(),
     debridProvider: provider.id, debridKey: env[provider.env].trim(),
     addonToken: env.ADDON_TOKEN, maxStreams, language: env.ELYSIUM_LANGUAGE || '',
+    aiometadataUrl: normalizeAiometadataUrl(env.AIOMETADATA_MANIFEST_URL || ''),
   };
 }

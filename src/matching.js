@@ -1,31 +1,31 @@
 export function parseVideoId(type, id) {
-  const movie = /^(tt\d{7,10})$/.exec(id);
-  const series = /^(tt\d{7,10}):(\d{1,3}):(\d{1,4})$/.exec(id);
-  if (type === 'movie' && movie) return { type, apiType: 'movie', imdbId: movie[1] };
-  if (type === 'series' && series && Number(series[3]) > 0) {
-    return { type, apiType: 'tv', imdbId: series[1], season: Number(series[2]), episode: Number(series[3]) };
-  }
-  return null;
+  if (!['movie', 'series'].includes(type) || typeof id !== 'string') return null;
+  const match = /^(tt\d{7,10}|(?:tmdb|tvdb):[1-9]\d{0,11})(?::(\d{1,3}):(\d{1,4}))?$/.exec(id);
+  if (!match || (type === 'movie' ? match[2] !== undefined : match[2] === undefined || Number(match[3]) < 1)) return null;
+  const metaId = match[1];
+  const identity = metaId.startsWith('tt') ? { imdbId: metaId }
+    : metaId.startsWith('tmdb:') ? { tmdbId: metaId.slice(5) } : { tvdbId: metaId.slice(5) };
+  return { type, apiType: type === 'movie' ? 'movie' : 'tv', ...identity,
+    ...(type === 'series' ? { season: Number(match[2]), episode: Number(match[3]) } : {}) };
 }
 
+export const metadataId = video => video.imdbId || (video.tmdbId ? `tmdb:${video.tmdbId}` : `tvdb:${video.tvdbId}`);
 const normalize = value => String(value || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-const numericId = value => /^\d+$/.test(String(value)) && Number(value) > 0 ? Number(value) : null;
+const numericId = value => /^[1-9]\d{0,11}$/.test(String(value)) ? String(value) : undefined;
 export function matchTitles(titles, meta, video) {
-  const tmdb = numericId(meta.moviedb_id ?? meta.tmdb_id);
-  const candidates = titles.filter(title => title.type === video.apiType);
-  const byId = candidates.filter(title => {
-    const candidateTmdb = numericId(title.tmdb_id);
-    if (tmdb && candidateTmdb) return candidateTmdb === tmdb;
-    return title.imdb_id === video.imdbId;
-  });
+  const expected = {
+    imdb_id: video.imdbId || meta.imdb_id,
+    tmdb_id: video.tmdbId || numericId(meta.moviedb_id ?? meta.tmdb_id),
+    tvdb_id: video.tvdbId || numericId(meta.tvdb_id),
+  };
+  const fields = Object.keys(expected).filter(key => expected[key]);
+  const conflicts = title => fields.some(key => title[key] && String(title[key]) !== expected[key]);
+  const candidates = titles.filter(title => title.type === video.apiType && !conflicts(title));
+  const byId = candidates.filter(title => fields.some(key => title[key] && String(title[key]) === expected[key]));
   if (byId.length) return byId;
   const year = String(meta.year || meta.releaseInfo || '').match(/^\d{4}/)?.[0];
   if (!year) return [];
-  const fallback = candidates.filter(title => {
-    if (title.imdb_id && title.imdb_id !== video.imdbId) return false;
-    if (tmdb && numericId(title.tmdb_id)) return false;
-    return String(title.year) === year && normalize(title.title) === normalize(meta.name);
-  });
+  const fallback = candidates.filter(title => String(title.year) === year && normalize(title.title) === normalize(meta.name));
   // An ambiguous name/year match must not silently select a different work.
   return fallback.length === 1 ? fallback : [];
 }

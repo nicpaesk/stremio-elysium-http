@@ -5,6 +5,7 @@ import { Cache } from './cache.js';
 import { normalizeCacheTtl } from './cache-settings.js';
 import { AddonError, publicError } from './errors.js';
 import { Elysium } from './elysium.js';
+import { verifyMetadataManifest } from './metadata.js';
 import { createProvider } from './providers/index.js';
 import { ProfileStore, validateProfile, publicProfile } from './profiles.js';
 import { hashPassword, verifyPassword, validatePassword } from './passwords.js';
@@ -55,6 +56,7 @@ export function createHostedServer(config, options = {}) {
   const verifyProfile = options.verifyProfile || (async settings => {
     await new Elysium(settings.elysiumKey).get('me');
     await createProvider(settings).checkAccount();
+    await verifyMetadataManifest(settings.aiometadataUrl);
   });
   const cache = new Cache(30 * 60 * 1000, 100, options.now || Date.now);
   const cacheKey = profile => `${profile.uuid}:${profile.revision}`;

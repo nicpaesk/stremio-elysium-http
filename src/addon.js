@@ -3,11 +3,12 @@ import { normalizeCacheTtl } from './cache-settings.js';
 import { AddonError } from './errors.js';
 import { Elysium } from './elysium.js';
 import { createProvider, providerInfo } from './providers/index.js';
-import { createRequester, readJson, httpUrl } from './http.js';
-import { parseVideoId, matchTitles, usableRelease, isVideo } from './matching.js';
+import { httpUrl } from './http.js';
+import { createMetadataResolver, episodeIsConsistent } from './metadata.js';
+import { parseVideoId, metadataId, matchTitles, usableRelease, isVideo } from './matching.js';
 
 export const manifest = {
-  id: 'org.nicpaesk.elysium.http', version: '0.6.0', name: 'Elysium HTTP',
+  id: 'org.nicpaesk.elysium.http', version: '0.7.0', name: 'Elysium HTTP',
   description: 'HTTP streams from Elysium, resolved through your selected playback provider.',
   resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt'] }],
   types: ['movie', 'series'], catalogs: [], idPrefixes: ['tt'],
@@ -17,8 +18,7 @@ export const manifest = {
 const values = value => Array.isArray(value) ? value.join(', ') : typeof value === 'string' ? value : '';
 const qualityRank = release => Number(`${release.quality} ${release.file_name}`.match(/(2160|1080|720|480)p/i)?.[1] || 0);
 
-export function createAddon(config, { fetchImpl, elysium, debrid, metadata, now = Date.now } = {}) {
-  const request = createRequester(fetchImpl);
+export function createAddon(config, { fetchImpl, elysium, debrid, metadata, metadataRequest, now = Date.now } = {}) {
   const provider = providerInfo(config.debridProvider);
   elysium ||= new Elysium(config.elysiumKey, { fetchImpl, language: config.language });
   debrid ||= createProvider(config, { fetchImpl });
@@ -27,17 +27,14 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, now 
   const releaseCache = new Cache(ttl.releases * 1000, 300, now);
   const playbackCache = new Cache(ttl.playback * 1000, 100, now);
   const hosterCache = new Cache(ttl.hoster * 1000, 100, now);
-  metadata ||= async (type, imdbId) => {
-    const data = await readJson(await request(`https://v3-cinemeta.strem.io/meta/${type}/${imdbId}.json`), 'CINEMETA');
-    if (!data.meta?.name || (data.meta.imdb_id || data.meta.id) !== imdbId) throw new AddonError('CINEMETA_INVALID_RESPONSE', 'Cinemeta returned invalid title metadata.');
-    return data.meta;
-  };
+  metadata ||= createMetadataResolver(config, { fetchImpl, metadataRequest, now });
+  const idPrefixes = config.aiometadataUrl ? ['tt', 'tmdb:', 'tvdb:'] : ['tt'];
 
   async function streams(type, id) {
     const video = parseVideoId(type, id);
-    if (!video) return { streams: [], cacheMaxAge: 0 };
-    const releases = await releaseCache.load(`${type}:${video.imdbId}`, async () => {
-      const meta = await metaCache.load(`${type}:${video.imdbId}`, () => metadata(type, video.imdbId));
+    if (!video || (!config.aiometadataUrl && !video.imdbId)) return { streams: [], cacheMaxAge: 0 };
+    const releases = await releaseCache.load(`${type}:${metadataId(video)}`, async () => {
+      const meta = await metaCache.load(`${type}:${metadataId(video)}`, () => metadata(type, metadataId(video)));
       const results = await elysium.searchTitles(meta.name, video.apiType);
       const titles = matchTitles(results, meta, video);
       const rows = new Map();
@@ -47,8 +44,9 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, now 
           if (release.title?.id === title.id) rows.set(release.id, release);
         }
       }
-      return { rows: [...rows.values()], titleIds: new Set(titles.map(title => title.id)) };
+      return { meta, rows: [...rows.values()], titleIds: new Set(titles.map(title => title.id)) };
     });
+    if (!episodeIsConsistent(releases.meta, video, { requireVideo: Boolean(config.aiometadataUrl) })) return { streams: [], cacheMaxAge: 0 };
     const matching = releases.rows
       .filter(release => usableRelease(release, video, releases.titleIds))
       .sort((a, b) => qualityRank(b) - qualityRank(a) || b.id - a.id)
@@ -91,5 +89,5 @@ export function createAddon(config, { fetchImpl, elysium, debrid, metadata, now 
       return target.href;
     });
   }
-  return { manifest: { ...manifest, name: `Elysium HTTP · ${provider.name}` }, streams, play };
+  return { manifest: { ...manifest, idPrefixes, resources: [{ name: 'stream', types: ['movie', 'series'], idPrefixes }], name: `Elysium HTTP · ${provider.name}` }, streams, play };
 }
