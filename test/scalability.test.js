@@ -69,7 +69,7 @@ test('hosted profile eviction retains the provider job and a retry resumes witho
   assert.equal(f.runtime.jobRegistry.entries.size, 0);
 });
 
-test('evicting an in-flight profile allows completion without refilling its disposed data caches', async t => {
+test('active profiles retain completed data caches until later idle eviction', async t => {
   let unlock, markStarted;
   const waiting = new Promise(resolve => { unlock = resolve; });
   const started = new Promise(resolve => { markStarted = resolve; });
@@ -85,5 +85,9 @@ test('evicting an in-flight profile allows completion without refilling its disp
   const response = await playing;
   assert.equal(response.status, 302);
   await response.text();
+  assert.ok(f.runtime.cacheBudget.bytes > 0);
+  const evictIdle = await f.request(1, 'manifest.json');
+  assert.equal(evictIdle.status, 200);
+  await evictIdle.json();
   assert.equal(f.runtime.cacheBudget.bytes, 0);
 });

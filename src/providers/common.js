@@ -6,9 +6,13 @@ import { JobRegistry } from '../jobs.js';
 import { abortableWait, currentSignal } from '../work.js';
 
 export class ProviderClient {
-  constructor(name, code, base, apiKey, { fetchImpl } = {}) {
+  constructor(name, code, base, apiKey, { fetchImpl, accountBackoff } = {}) {
     Object.assign(this, { name, code, base, apiKey });
-    this.request = createRequester(fetchImpl);
+    this.request = createRequester(fetchImpl, 15000, { accountBackoff, service: code, apiKey,
+      // 1Fichier must inspect its response to apply explicit user/IP scope and
+      // its stronger flood cooldown in addition to generic account backoff.
+      rateLimitPassthrough: code === 'ONEFICHIER',
+    });
   }
   error(suffix, message, status = 502) {
     return new AddonError(`${this.code}_${suffix}`, message || `${this.name} could not process this request.`, status);

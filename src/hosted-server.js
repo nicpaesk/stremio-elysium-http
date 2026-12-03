@@ -1,7 +1,6 @@
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createAddon, manifest } from './addon.js';
-import { Cache } from './cache.js';
 import { normalizeCacheTtl } from './cache-settings.js';
 import { AddonError, publicError } from './errors.js';
 import { Elysium } from './elysium.js';
@@ -11,6 +10,8 @@ import { ProfileStore, validateProfile, publicProfile } from './profiles.js';
 import { hashPassword, verifyPassword, validatePassword } from './passwords.js';
 import { RateLimit, clientAddress } from './limits.js';
 import { createRuntime } from './runtime.js';
+import { ProfilePool } from './profile-pool.js';
+import { WorkTracker, currentContext, runWithContext } from './work.js';
 
 const assets = new Map([
   ['/', ['configure.html', 'text/html; charset=utf-8']],
@@ -53,18 +54,36 @@ function expectedRevision(body) {
 
 export function createHostedServer(config, options = {}) {
   const { logger = console, addonFactory = createAddon } = options;
-  const store = options.store || new ProfileStore(config);
   const runtime = options.runtime || createRuntime(config);
-  const sharedOptions = { cacheBudget: runtime.cacheBudget, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState };
+  const store = options.store || new ProfileStore({ ...config, cacheBudget: runtime.cacheBudget });
+  const sharedOptions = {
+    cacheBudget: runtime.cacheBudget, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState,
+    ...(runtime.publicMetadataCache ? { publicMetadataCache: runtime.publicMetadataCache } : {}),
+    ...(runtime.accountBackoff ? { accountBackoff: runtime.accountBackoff } : {}),
+  };
   const verifyProfile = options.verifyProfile || (async settings => {
-    await new Elysium(settings.elysiumKey).get('me');
+    await new Elysium(settings.elysiumKey, { accountBackoff: runtime.accountBackoff }).get('me');
     await createProvider(settings, sharedOptions).checkAccount();
     await verifyMetadataManifest(settings.aiometadataUrl);
   });
-  const cache = new Cache(30 * 60 * 1000, config.profileCacheMaxEntries ?? 100, options.now || Date.now, {
-    onEvict: addon => addon.dispose?.(),
+  const pool = new ProfilePool({
+    maxIdle: config.profileCacheMaxEntries ?? 100,
+    maxActive: (runtime.work?.maxConcurrent ?? config.workMaxConcurrent ?? 64) + (runtime.work?.maxQueued ?? config.workMaxQueued ?? 256),
+    now: options.now || Date.now,
   });
   const cacheKey = profile => `${profile.uuid}:${profile.revision}`;
+  const idleTtl = profile => Math.max(1800, ...Object.values(normalizeCacheTtl(profile.settings.cacheTtl))) * 1000;
+  const makeAddon = (profile, installToken) => addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl, addonToken: installToken }, sharedOptions);
+  async function useAddon(profile, installToken, operation) {
+    const lease = pool.acquire(cacheKey(profile), () => makeAddon(profile, installToken), idleTtl(profile));
+    const taskTracker = new WorkTracker();
+    try { return await runWithContext({ ...currentContext(), taskTracker }, () => operation(lease.value)); }
+    finally {
+      // The caller can stop waiting before a shared factory or detached provider
+      // transaction finishes. Keep its instance and work slot until that tail ends.
+      try { await taskTracker.whenIdle(); } finally { lease.release(); }
+    }
+  }
   const limitOptions = { now: options.now || Date.now };
   const profileLimitOptions = { ...limitOptions, maxKeys: Math.max(10000, config.maxProfiles ?? 10000) };
   const createLimit = new RateLimit(10, 10 * 60 * 1000, limitOptions);
@@ -129,6 +148,7 @@ export function createHostedServer(config, options = {}) {
     return fresh;
   }
   function stillCurrent(profile, installToken) {
+    if (typeof store.assertCurrent === 'function') return store.assertCurrent(installToken, profile);
     const current = store.getByInstall(installToken);
     if (current.revision !== profile.revision) throw changed();
   }
@@ -174,7 +194,7 @@ export function createHostedServer(config, options = {}) {
           (url.pathname === '/api/profiles' && ['PATCH', 'DELETE'].includes(req.method));
         let sessionProfile;
         if (sessionRoute) {
-          try { sessionProfile = store.getBySession(cookieToken(req)); }
+          try { sessionProfile = typeof store.getSessionIdentity === 'function' ? store.getSessionIdentity(cookieToken(req)) : store.getBySession(cookieToken(req)); }
           catch (error) { if (error.code !== 'AUTH_REQUIRED') throw error; }
         }
         admitManagement(sessionProfile);
@@ -229,7 +249,7 @@ export function createHostedServer(config, options = {}) {
           passwordLimit.take(previous.uuid);
           const passwordHash = await hashPassword(body.password);
           const profile = store.claim(body.managementToken, previous.revision, passwordHash);
-          cache.delete(cacheKey(previous));
+          pool.retire(cacheKey(previous));
           return send(200, signIn(req, res, profile, remember));
         }
         if (url.pathname === '/api/profiles' && req.method === 'PATCH') {
@@ -241,7 +261,7 @@ export function createHostedServer(config, options = {}) {
           await check(settings, req, res, previous.uuid);
           authenticate(req, body);
           const profile = store.update(previous.uuid, revision, settings);
-          cache.delete(cacheKey(previous));
+          pool.retire(cacheKey(previous));
           return send(200, links(profile));
         }
         if (url.pathname === '/api/profiles/rotate' && req.method === 'POST') {
@@ -250,7 +270,7 @@ export function createHostedServer(config, options = {}) {
           const revision = expectedRevision(body);
           await currentPassword(req, body, previous);
           const profile = store.rotate(previous.uuid, revision);
-          cache.delete(cacheKey(previous));
+          pool.retire(cacheKey(previous));
           return send(200, links(profile));
         }
         if (url.pathname === '/api/profiles/password' && req.method === 'POST') {
@@ -262,7 +282,7 @@ export function createHostedServer(config, options = {}) {
           const passwordHash = await hashPassword(body.newPassword);
           authenticate(req, body);
           const profile = store.changePassword(previous.uuid, previous.authVersion, passwordHash);
-          cache.delete(cacheKey(previous));
+          pool.retire(cacheKey(previous));
           return send(200, signIn(req, res, profile, remember));
         }
         if (url.pathname === '/api/profiles' && req.method === 'DELETE') {
@@ -271,7 +291,7 @@ export function createHostedServer(config, options = {}) {
           const revision = expectedRevision(body);
           await currentPassword(req, body, previous);
           store.remove(previous.uuid, revision);
-          cache.delete(cacheKey(previous));
+          pool.retire(cacheKey(previous));
           setCookie(res, null);
           return send(200, { deleted: true });
         }
@@ -303,19 +323,14 @@ export function createHostedServer(config, options = {}) {
         res.writeHead(302, { Location: `${config.publicBaseUrl}/configure#profile=${profile.uuid}${profile.passwordHash ? '' : '&legacy=1'}` });
         return res.end();
       }
-      let addon = cache.get(cacheKey(profile));
-      if (!addon) {
-        addon = addonFactory({ ...profile.settings, publicBaseUrl: config.publicBaseUrl, addonToken: installToken }, sharedOptions);
+      if (manifestRoute) {
+        const manifest = pool.read(cacheKey(profile), () => makeAddon(profile, installToken), idleTtl(profile), addon => addon.manifest);
+        return send(200, { ...manifest, behaviorHints: { ...manifest.behaviorHints, configurable: true, configurationRequired: false } });
       }
-      // Keep active instances at least as long as their longest cache duration.
-      // The configured profile-count bound still permits earlier eviction.
-      const idleTtl = Math.max(1800, ...Object.values(normalizeCacheTtl(profile.settings.cacheTtl))) * 1000;
-      cache.set(cacheKey(profile), addon, idleTtl);
-      if (manifestRoute) return send(200, { ...addon.manifest, behaviorHints: { ...addon.manifest.behaviorHints, configurable: true, configurationRequired: false } });
       if (streamRoute) {
         const result = req.method === 'HEAD' ? {} : await runtime.run(req, res, 'search', () => {
           stillCurrent(profile, installToken);
-          return addon.streams(parts[1], parts[2].slice(0, -5));
+          return useAddon(profile, installToken, addon => addon.streams(parts[1], parts[2].slice(0, -5)));
         }, profile.uuid);
         stillCurrent(profile, installToken);
         return send(200, result);
@@ -324,7 +339,7 @@ export function createHostedServer(config, options = {}) {
       if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }
       const location = await runtime.run(req, res, 'play', () => {
         stillCurrent(profile, installToken);
-        return addon.play(parts[2], parts[1]);
+        return useAddon(profile, installToken, addon => addon.play(parts[2], parts[1]));
       }, profile.uuid);
       stillCurrent(profile, installToken);
       res.writeHead(302, { Location: location });
@@ -342,7 +357,7 @@ export function createHostedServer(config, options = {}) {
       return send(safe.status, { streams: [], error: { code: safe.code, message: safe.message }, cacheMaxAge: 0 });
     }
   });
-  server.on('close', () => cache.clear());
+  server.on('close', () => pool.close());
   if (!options.store) server.on('close', () => store.close());
   return server;
 }

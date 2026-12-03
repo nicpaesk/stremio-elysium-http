@@ -1,6 +1,9 @@
 // Operator limits apply to one Node process. Profile settings cannot raise them.
 export const runtimeSettings = Object.freeze({
   CACHE_MAX_MB: ['cacheMaxMb', 128, 0, 16384],
+  PUBLIC_METADATA_CACHE_MAX_ENTRIES: ['publicMetadataCacheMaxEntries', 1000, 0, 100000],
+  PUBLIC_METADATA_CACHE_MAX_MB: ['publicMetadataCacheMaxMb', 32, 0, 16384],
+  ACCOUNT_BACKOFF_MAX_ENTRIES: ['accountBackoffMaxEntries', 10000, 1, 100000],
   UPSTREAM_MAX_CONCURRENT: ['upstreamMaxConcurrent', 64, 1, 4096],
   UPSTREAM_MAX_QUEUED: ['upstreamMaxQueued', 256, 0, 100000],
   UPSTREAM_MAX_RESPONSE_BYTES: ['upstreamMaxResponseBytes', 2097152, 1024, 16777216],

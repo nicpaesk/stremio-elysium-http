@@ -4,13 +4,19 @@ import { OneFichierState } from './providers/onefichier.js';
 import { AddonError } from './errors.js';
 import { loadRuntimeSettings } from './runtime-settings.js';
 import { Semaphore, cancelled, timedOut, runWithContext, waitFor } from './work.js';
+import { PublicMetadataCache } from './public-metadata.js';
+import { AccountBackoff } from './backoff.js';
 
 export function createRuntime(config = {}) {
   const settings = { ...loadRuntimeSettings(), ...config };
   const work = new Semaphore(settings.workMaxConcurrent, settings.workMaxQueued);
   const profiles = new Map();
+  const cacheBudget = new CacheBudget(settings.cacheMaxMb * 1024 * 1024);
   const runtime = {
-    cacheBudget: new CacheBudget(settings.cacheMaxMb * 1024 * 1024),
+    cacheBudget,
+    publicMetadataCache: new PublicMetadataCache({ maxEntries: settings.publicMetadataCacheMaxEntries,
+      maxBytes: settings.publicMetadataCacheMaxMb * 1024 * 1024, budget: cacheBudget }),
+    accountBackoff: new AccountBackoff({ maxEntries: settings.accountBackoffMaxEntries }),
     jobRegistry: new JobRegistry({ maxEntries: settings.pendingJobMaxEntries }),
     oneFichierState: new OneFichierState({
       maxConcurrent: settings.oneFichierMaxConcurrent,

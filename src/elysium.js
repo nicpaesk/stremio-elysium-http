@@ -3,8 +3,8 @@ import { createRequester, readJson, httpUrl } from './http.js';
 
 const BASE = 'https://elysium-les5zamis.com/api/v1/';
 export class Elysium {
-  constructor(apiKey, { fetchImpl, language = '', maxPages = 30 } = {}) {
-    this.request = createRequester(fetchImpl);
+  constructor(apiKey, { fetchImpl, language = '', maxPages = 30, accountBackoff } = {}) {
+    this.request = createRequester(fetchImpl, 15000, { accountBackoff, service: 'ELYSIUM', apiKey });
     this.headers = { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' };
     this.language = language;
     this.maxPages = maxPages;

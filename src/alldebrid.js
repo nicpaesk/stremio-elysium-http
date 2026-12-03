@@ -17,8 +17,10 @@ const MESSAGES = {
 };
 
 export class AllDebrid {
-  constructor(apiKey, { fetchImpl, wait = sleep, now = Date.now, delayedWaitMs = 25000, jobRegistry } = {}) {
-    this.request = createRequester(fetchImpl);
+  constructor(apiKey, { fetchImpl, wait = sleep, now = Date.now, delayedWaitMs = 25000, jobRegistry, accountBackoff } = {}) {
+    this.request = createRequester(fetchImpl, 15000, { accountBackoff, service: 'ALLDEBRID', apiKey,
+      isRateLimited: data => data?.status !== 'success' && ['LINK_HOST_LIMIT_REACHED', 'LINK_TOO_MANY_DOWNLOADS'].includes(data?.error?.code),
+    });
     this.apiKey = apiKey;
     this.wait = wait;
     this.now = now;

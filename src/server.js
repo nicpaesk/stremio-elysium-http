@@ -18,7 +18,8 @@ export function createServer(config, options = {}) {
 }
 
 function createSingleServer(config, { addon, logger = console, runtime = createRuntime(config) } = {}) {
-  addon ||= createAddon(config, { cacheBudget: runtime.cacheBudget, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState });
+  addon ||= createAddon(config, { cacheBudget: runtime.cacheBudget, publicMetadataCache: runtime.publicMetadataCache,
+    accountBackoff: runtime.accountBackoff, jobRegistry: runtime.jobRegistry, state: runtime.oneFichierState });
   return http.createServer({ requestTimeout: 60000, headersTimeout: 10000, maxHeaderSize: 16384 }, async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');

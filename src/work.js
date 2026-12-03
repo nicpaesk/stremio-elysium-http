@@ -9,6 +9,28 @@ export const runWithContext = (context, factory) => contexts.run(context, factor
 export const cancelled = () => new AddonError('REQUEST_CANCELLED', 'The request was cancelled.', 503);
 export const timedOut = () => new AddonError('REQUEST_TIMEOUT', 'The request took too long. Try again shortly.', 503);
 
+// Track the underlying factories as well as their cancellable caller promises.
+// A profile must not be discarded while a submitted job is still being saved.
+export class WorkTracker {
+  constructor() { this.pending = new Set(); }
+  track(promise) {
+    const task = Promise.resolve(promise);
+    this.pending.add(task);
+    const settled = () => this.pending.delete(task);
+    task.then(settled, settled);
+    return task;
+  }
+  async whenIdle() {
+    while (this.pending.size) await Promise.allSettled([...this.pending]);
+  }
+}
+
+export function trackWork(promise) {
+  const context = currentContext();
+  for (const tracker of new Set([context.instanceTracker, context.taskTracker])) tracker?.track(promise);
+  return promise;
+}
+
 export function chargeResponseBytes(bytes) {
   const budget = currentContext().responseBudget;
   if (!budget) return;
@@ -47,6 +69,7 @@ export function shareWork(map, key, factory) {
     map.set(key, work);
     work.promise = Promise.resolve().then(() => runWithContext({ ...context, signal: controller.signal }, factory))
       .finally(() => { clearTimeout(timer); if (map.get(key) === work) map.delete(key); });
+    trackWork(work.promise);
   }
   work.waiters++;
   return waitFor(work.promise, caller).finally(() => {

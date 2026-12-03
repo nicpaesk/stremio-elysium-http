@@ -54,15 +54,19 @@ export async function verifyMetadataManifest(value, { metadataRequest = requestM
   if (url) return validManifest(await metadataRequest(url));
 }
 
-export function createMetadataResolver(config, { fetchImpl, metadataRequest = requestMetadataJson, now = Date.now, cacheBudget } = {}) {
+export function createMetadataResolver(config, { fetchImpl, metadataRequest = requestMetadataJson, now = Date.now, cacheBudget, publicMetadataCache } = {}) {
   const url = normalizeAiometadataUrl(config.aiometadataUrl);
   const request = createRequester(fetchImpl);
-  const manifestCache = new Cache(normalizeCacheTtl(config.cacheTtl).metadata * 1000, 1, now, { budget: cacheBudget });
+  const metadataTtl = normalizeCacheTtl(config.cacheTtl).metadata * 1000;
+  const manifestCache = new Cache(metadataTtl, 1, now, { budget: cacheBudget });
   const resolve = async (type, id) => {
     if (!url) {
       if (!id.startsWith('tt')) throw new AddonError('METADATA_SOURCE_REQUIRED', 'Configure an AIOMetadata manifest URL to look up TMDB or TVDB identifiers.', 400);
-      const data = await readJson(await request(`https://v3-cinemeta.strem.io/meta/${type}/${encodeURIComponent(id)}.json`), 'CINEMETA');
-      return validateMetadata(data.meta, type, id);
+      const fetchMetadata = async () => {
+        const data = await readJson(await request(`https://v3-cinemeta.strem.io/meta/${type}/${encodeURIComponent(id)}.json`), 'CINEMETA');
+        return validateMetadata(data.meta, type, id);
+      };
+      return publicMetadataCache ? publicMetadataCache.load(type, id, metadataTtl, fetchMetadata) : fetchMetadata();
     }
     const manifest = await manifestCache.load('manifest', () => verifyMetadataManifest(url, { metadataRequest }));
     if (!supports(manifest, type, id)) throw new AddonError('METADATA_ID_UNSUPPORTED', 'The configured metadata source does not support this type of identifier.');
@@ -72,6 +76,7 @@ export function createMetadataResolver(config, { fetchImpl, metadataRequest = re
     const data = await metadataRequest(endpoint.href);
     return validateMetadata(data?.meta, type, id);
   };
+  resolve.sharedPublicCache = !url && !!publicMetadataCache;
   resolve.dispose = () => { manifestCache.ttlMs = 0; manifestCache.clear(); };
   return resolve;
 }

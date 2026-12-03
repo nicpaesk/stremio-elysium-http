@@ -84,7 +84,9 @@ Open the collapsed **Advanced · caching** section in the configuration editor t
 
 Expiry is checked on the next request; it does not schedule a background refresh. The caches are nested: metadata is consulted only when the release cache misses, and hoster links are consulted only when the playback-link cache misses. Shortening or disabling an inner cache therefore does not bypass a valid result in the outer cache.
 
-The settings are saved inside each encrypted profile as `cacheTtl` (`metadata`, `releases`, `hoster`, `playback`). Profiles created before these controls existed receive the defaults. Saving a change clears only that profile's caches and preserves its manifest URL. Cached results remain isolated between profiles and live only in bounded memory; a restart or eviction can discard them before their chosen lifetime ends.
+The settings are saved inside each encrypted profile as `cacheTtl` (`metadata`, `releases`, `hoster`, `playback`). Profiles created before these controls existed receive the defaults. Saving a change clears only that profile's caches and preserves its manifest URL. Private metadata, Elysium releases, and playback caches remain isolated between profiles. Public Cinemeta metadata can be reused across profiles, subject to each profile's metadata lifetime and the operator's shared-cache limits. All retained results live in bounded memory; a restart or eviction can discard them before their chosen lifetime ends.
+
+A shared Cinemeta result keeps its original fetch time: reading it from another profile does not restart its freshness clock. A profile with metadata lifetime `0` bypasses retained metadata reads and writes but can still join the same in-flight public lookup. Private AIOMetadata URLs and their results are not placed in this shared public cache.
 
 Keep playback-link caching short unless you have tested your provider: a longer lifetime can return a media URL that the provider has already expired. Reducing hoster-link caching can make Elysium's download endpoint run more often, affecting its download counter. Changing these settings does not change the provider's own caching, link expiry, or delayed-job behavior.
 
@@ -173,19 +175,24 @@ Change these values in `.env` and restart the process. The existing Docker Compo
 | `CONFIG_ENCRYPTION_KEY` | Stable 32-byte key encoded as 64 hex characters | Required in multi mode |
 | `DATA_DIR` | Persistent writable SQLite directory | `./data`; `/app/data` in Docker |
 | `MAX_PROFILES` | Maximum saved configurations in the database | `10000` |
-| `PROFILE_CACHE_MAX_ENTRIES` | Maximum retained in-memory profile instances in multi mode; integer `1`–`100000` | `100` |
+| `PROFILE_CACHE_MAX_ENTRIES` | Maximum idle profile instances retained in multi mode; integer `1`–`100000`; active instances stay pinned | `100` |
 | `PUBLIC_BASE_URL` | Exact public HTTPS origin; HTTP allowed on localhost in multi mode | `http://localhost:7000` |
 | `HOST`, `PORT` | Listening interface and port | `0.0.0.0`, `7000` |
 | `TRUST_PROXY_HOPS` | Number of trusted reverse proxies, from 0 to 5 | `0` |
 
 ### Cache retention and memory
 
-`PROFILE_CACHE_MAX_ENTRIES` controls how many profile instances the process retains, independently of `MAX_PROFILES` (stored configurations) and each profile's four cache lifetimes. Evicted instances are recreated on their next request with empty lookup caches. AllDebrid and Debrid-Link pending jobs are retained separately, so profile-cache eviction no longer loses those jobs. The profile-instance setting has no effect in single-account mode.
+`PROFILE_CACHE_MAX_ENTRIES` controls idle profile-instance retention, independently of `MAX_PROFILES` (stored configurations) and each profile's four cache lifetimes. An instance is pinned by UUID and revision while admitted work uses it, through the actual end of that work even if its client disconnects. Active instances can temporarily exceed the idle capacity, subject to the work-admission limits. Idle eviction therefore does not replace an instance that is still doing work or split its in-flight lookups. Evicted idle instances are recreated on their next request; retained public metadata and the separate AllDebrid/Debrid-Link job registry can still be reused. The profile-instance setting has no effect in single-account mode.
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `CACHE_MAX_MB` | Budget for estimated retained cache data, measured as serialized data plus overhead | `128` |
+| `PUBLIC_METADATA_CACHE_MAX_ENTRIES` | Maximum shared public Cinemeta metadata entries; integer `0`–`100000`; `0` disables retention | `1000` |
+| `PUBLIC_METADATA_CACHE_MAX_MB` | Estimated-data budget for shared public Cinemeta metadata; integer `0`–`16384`; `0` disables retention; also counts within `CACHE_MAX_MB` | `32` |
 | `PENDING_JOB_MAX_ENTRIES` | Maximum retained AllDebrid/Debrid-Link job records in the shared process registry | `10000` |
+| `ACCOUNT_BACKOFF_MAX_ENTRIES` | Maximum active or cooling-down service/account records; integer `1`–`100000` | `10000` |
+
+The shared public-metadata cache must fit both its own entry/byte limits and the global `CACHE_MAX_MB` budget; its 32 MiB default is a partition of that budget, not an additional allowance. Either public-cache setting at `0` disables retained public metadata while still allowing concurrent lookups to share in-flight work. Private AIOMetadata is unaffected by those public-cache settings.
 
 `CACHE_MAX_MB` is **not a hard process-RAM/RSS limit**. Live requests, queues, parsed objects, SQLite, password hashing, and runtime overhead also use memory. Entry counts and the cache-data budget bound different parts of retained state; neither replaces a concurrency limit. Reaching a cache budget or entry limit can shorten a user's selected cache lifetime.
 
@@ -193,7 +200,7 @@ For roughly 1,000 active users, `PROFILE_CACHE_MAX_ENTRIES=1000`, or `1500` for 
 
 ### Work and upstream limits
 
-The cache-data budget, pending-job registry, work limits, upstream limits, deadlines, and native 1Fichier controls apply in both application modes. The profile-instance retention setting and the two request-rate settings below apply only in multi mode.
+The cache-data budget, shared public-metadata cache, pending-job registry, account backoff, work limits, upstream limits, deadlines, and native 1Fichier controls apply in both application modes. The profile-instance retention setting and the two request-rate settings below apply only in multi mode.
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
@@ -217,15 +224,23 @@ These controls bound admitted work and waiting requests rather than promising a 
 
 Profile creation remains limited to 10 attempts per IP per 10 minutes. Authenticated management requests are limited to 60 per UUID per 10 minutes; unauthenticated management requests use a separate limit of 60 per IP per 10 minutes. Legacy management-token read/claim requests retain both the IP and UUID limits. Sign-in allows 30 attempts per IP per 15 minutes, plus five failed attempts per UUID/IP pair in that window. Authenticated current-password checks have a separate allowance of five failed attempts per UUID per 15 minutes. The failed-password counters reset after successful verification. At most four scrypt operations run concurrently (about 128 MiB of working memory in total), alongside a limit of 20 upstream account-verification operations. Correct `TRUST_PROXY_HOPS` settings remain necessary for IP-based controls behind a proxy.
 
+### Account backoff
+
+For Elysium and all five playback providers, the server remembers upstream rate-limit responses by service and hashed account credential. HTTP `429`, HTTP `503` with `Retry-After`, and recognized AllDebrid host-quota or too-many-downloads errors pause subsequent requests for that service/account. It respects the retry delay with a default of 30 seconds and a maximum of one hour. All profiles using that account share the cooldown; a different account has its own record. Requests during the pause return a retry delay instead of immediately calling the upstream again.
+
+Backoff does **not automatically replay POST requests** or switch accounts. Retry from the player after the reported delay; existing delayed-job handling still avoids duplicate submissions where a job is known. Native 1Fichier also retains its separate account/IP lock rules and shared IP cooldown. Backoff state is bounded by `ACCOUNT_BACKOFF_MAX_ENTRIES`, kept in this process only, and lost on restart.
+
 ## Privacy and account separation
 
 API keys, any saved AIOMetadata manifest URL, and install tokens are encrypted at rest using AES-256-GCM. Installation-token lookup identifiers, browser session tokens and legacy management tokens are stored as SHA-256 hashes. Editing passwords are stored as salted scrypt hashes (`N=32768`, `r=8`, `p=1`, a random 16-byte salt), never as plaintext or as part of the installation URL. A UUID alone cannot load private settings or authorize a change.
+
+The profile store reuses prepared SQLite statements and a bounded in-memory cache of decrypted profile payloads to reduce repeated work. The payload cache uses the `PROFILE_CACHE_MAX_ENTRIES` count, a 30-minute lifetime, and the global cache-data budget. It still reads the current database row before reusing a payload; post-lookup revision checks use a lightweight current-row query. These optimizations do not replace authentication or hide configuration changes, installation-link rotation, or deletion. Decrypted payloads are not written back to disk as plaintext.
 
 The browser receives an `HttpOnly`, `SameSite=Strict` session cookie. HTTPS adds `Secure` and the `__Host-` cookie prefix. Profile API calls require same-origin JSON requests; the page does not store passwords, API keys or personal metadata URLs in local storage. Legacy management tokens remain in the URL fragment and travel only in the upgrade API's JSON bodies. The page uses local assets, no analytics or third-party scripts, a restrictive content security policy, and a no-referrer policy.
 
 Encryption protects stored data, but the running server must decrypt keys to contact providers. **Users must trust the instance operator and hosting platform.** HTTPS protects submitted credentials in transit. Keep the installation URL private: anyone with it can request streams through that user's accounts, though it does not authorize editing. Keep the editing password private too: an authenticated editor can change settings, retrieve or regenerate the installation link, or delete the profile. Raw API keys, the saved AIOMetadata URL, and password hashes are never returned by the profile API.
 
-Each profile has its own Elysium client, provider client, search caches and playback caches. Lookup and playback caches remain isolated between profiles. The separate AllDebrid/Debrid-Link job registry is keyed by provider, account-credential hash and source-link hash: different accounts cannot reuse one another's jobs, while profiles using the same account and source can share an in-flight job and receive the same resolved URL. Native 1Fichier shares account pacing and successful account-check expiry for the same credential, indexed by its hash, with an additional process-wide concurrency limit and IP cooldown. Saved changes increment a revision and invalidate the affected cached add-on. The server checks profile validity on every authenticated request and checks the revision again after stream lookup or playback resolution, so an in-flight request using an obsolete or revoked profile cannot return its result. Concurrent stale edits are rejected instead of overwriting newer settings. Application logs contain sanitized error codes only. `.env`, keys, databases and local data are excluded from Git; Docker copies only application files.
+Each profile has its own Elysium client, provider client, private metadata, search caches and playback caches. Public Cinemeta metadata is shared separately; private AIOMetadata results, authenticated release lookups, and playback caches remain scoped to their profile. The separate AllDebrid/Debrid-Link job registry is keyed by provider, account-credential hash and source-link hash: different accounts cannot reuse one another's jobs, while profiles using the same account and source can share an in-flight job and receive the same resolved URL. Native 1Fichier shares account pacing and successful account-check expiry for the same credential, indexed by its hash, with an additional process-wide concurrency limit and IP cooldown. Saved changes increment a revision and invalidate the affected cached add-on. The server checks profile validity on every authenticated request and checks the revision again after stream lookup or playback resolution, so an in-flight request using an obsolete or revoked profile cannot return its result. Concurrent stale edits are rejected instead of overwriting newer settings. Application logs contain sanitized error codes only. `.env`, keys, databases and local data are excluded from Git; Docker copies only application files.
 
 ## Playback workflow
 
@@ -245,7 +260,7 @@ Each profile has its own Elysium client, provider client, search caches and play
 
 There is no automatic provider/account fallback. The provider must return one unambiguous directly playable video file. Archives, password-protected links and season-pack browsing are not supported. Releases with no filename extension can appear as options, but the resolved file must have a supported video extension. When matching is uncertain, no streams are returned.
 
-Elysium’s download endpoint increments `downloads_count` and records an activity entry according to its documentation. Playback resolution calls it when no hoster link is cached. Completed lookup lifetimes are configurable under [Advanced caching](#advanced-caching); concurrent requests share work **within one profile**. The server retains at most `PROFILE_CACHE_MAX_ENTRIES` profile instances in memory (default `100`). An instance expires after being idle for the greater of 30 minutes and its longest configured cache lifetime; using it renews that idle period. Restart or eviction loses its lookup caches, even when a longer lookup lifetime was selected. Authenticated responses use `private, no-store`.
+Elysium’s download endpoint increments `downloads_count` and records an activity entry according to its documentation. Playback resolution calls it when no hoster link is cached. Completed lookup lifetimes are configurable under [Advanced caching](#advanced-caching); concurrent requests share work **within one profile**. The server retains at most `PROFILE_CACHE_MAX_ENTRIES` idle profile instances (default `100`) and pins active UUID/revision instances until their work actually finishes. An idle instance expires after the greater of 30 minutes and its longest configured cache lifetime; using it renews that idle period. Restart or idle eviction can lose its private lookup caches, even when a longer lookup lifetime was selected. Authenticated responses use `private, no-store`.
 
 AllDebrid and Debrid-Link processing jobs are held separately from profile instances. Selecting the stream again resumes a retained job, including after profile-cache eviction. Job records last at most 30 minutes for AllDebrid or 24 hours for Debrid-Link; restarting the process loses these in-memory records. The registry is bounded separately by `PENDING_JOB_MAX_ENTRIES`, validates the size of retained job fields, and does not evict unexpired jobs to admit new ones. These operational records are outside `CACHE_MAX_MB`. If a submission fails ambiguously after it may have reached the provider, a five-minute marker prevents an immediate duplicate submission. It cannot determine whether the provider accepted that request. Polling, queue waits and upstream calls remain subject to the playback deadline.
 

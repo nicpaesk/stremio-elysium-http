@@ -95,9 +95,9 @@ export class JobRegistry {
             } catch (error) {
               // A timed-out POST may have created work remotely. Do not retry
               // it immediately when no usable response/job ID was received.
-              if (error?.requestStarted === false) {
-                // Admission failed before fetch: the provider cannot have
-                // created a job, so the next request may safely try again.
+              if (error?.requestStarted === false || error?.providerRejected === true) {
+                // Admission failed before fetch or the provider explicitly
+                // rejected the submission. Its account cooldown governs retry.
                 if (this.entries.get(key) === record) this.entries.delete(key);
               } else {
                 record.uncertain = true;
